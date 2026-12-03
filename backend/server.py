@@ -43,8 +43,9 @@ import userdata
 import anomaly
 import rules as rulesmod
 import ctxflags
+import rdns
 
-VERSION = "1.12.0"
+VERSION = "1.13.0"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.dirname(BASE_DIR)
@@ -85,6 +86,8 @@ DEFAULT_CONFIG = {
     "https_self_signed": True,
     # Bei aktivem HTTPS leitet listen_port alle Anfragen auf HTTPS um
     "http_redirect": True,
+    # Namen lokaler Geraete per Reverse DNS ergaenzen (fragt den DNS-Server des Systems)
+    "reverse_dns": True,
     # Verhaltensprofile lokaler Geraete und Warnungen bei Abweichungen
     "anomaly_detection": True,
     "anomaly_learning_days": 7,
@@ -948,6 +951,7 @@ class Ingestor(threading.Thread):
             c.execute("DELETE FROM eve_index WHERE minute < ?", (cutoff,))
             c.execute("DELETE FROM ip_names WHERE last_seen < ?", (cutoff,))
             c.execute("DELETE FROM hosts WHERE last_seen < ?", (cutoff,))
+            c.execute("DELETE FROM rdns WHERE ip NOT IN (SELECT ip FROM hosts)")
             c.execute("DELETE FROM macs WHERE last_seen < ?", (cutoff,))
             c.execute("DELETE FROM fp_clients WHERE last_seen < ?", (cutoff,))
             c.execute("DELETE FROM fp_servers WHERE last_seen < ?", (cutoff,))
@@ -1616,7 +1620,9 @@ class Api:
     def _device_data(self):
         """Rohdaten aus hosts/macs/device_names plus erkannte geteilte MACs."""
         with self.db() as c:
-            hosts = [dict(r) for r in c.execute("SELECT ip, mac, first_seen, last_seen FROM hosts")]
+            hosts = [dict(r) for r in c.execute(
+                "SELECT h.ip, h.mac, h.first_seen, h.last_seen, r.name AS rdns "
+                "FROM hosts h LEFT JOIN rdns r ON r.ip = h.ip")]
             macs = {r["mac"]: dict(r) for r in c.execute("SELECT * FROM macs")}
             names = {(r["kind"], r["key"]): r["name"] for r in c.execute("SELECT kind, key, name FROM device_names")}
         day = time.time() - 86400
@@ -1627,13 +1633,23 @@ class Api:
         shared = {m for m, n in v4.items() if n >= self.SHARED_MAC_IPS}
         return hosts, macs, names, shared
 
+    @staticmethod
+    def _rdns_by_mac(hosts):
+        """Reverse-DNS-Name je MAC: IPv4 vor IPv6, zuletzt gesehene Adresse zuerst."""
+        out = {}
+        for h in sorted(hosts, key=lambda h: (":" in h["ip"], -(h["last_seen"] or 0))):
+            if h["mac"] and h["rdns"]:
+                out.setdefault(h["mac"], h["rdns"])
+        return out
+
     def device_map(self):
         """{ip: {name, source, mac, shared}} fuer alle lokalen IPs (10 s Cache).
-        Reihenfolge: Name der MAC > Name der IP > DHCP-Hostname."""
+        Reihenfolge: Name der MAC > Name der IP > DHCP-Hostname > Reverse DNS."""
         ts, m = self._dev_cache
         if m is not None and time.time() - ts < 10:
             return m
         hosts, macs, names, shared = self._device_data()
+        mac_rdns = self._rdns_by_mac(hosts)
         m = {}
         for h in hosts:
             ip, mac = h["ip"], h["mac"]
@@ -1645,6 +1661,9 @@ class Api:
                 name, src = names[("ip", ip)], "ip"
             elif usable and (macs.get(mac) or {}).get("dhcp_name"):
                 name, src = macs[mac]["dhcp_name"], "dhcp"
+            else:
+                name = mac_rdns.get(mac) if usable else h["rdns"]
+                src = "rdns" if name else None
             m[ip] = {"name": name, "source": src, "mac": mac, "shared": bool(mac and mac in shared)}
         for (kind, key), name in names.items():
             if kind == "ip" and key not in m:
@@ -1657,6 +1676,7 @@ class Api:
 
     def devices(self, q):
         hosts, macs, names, shared = self._device_data()
+        mac_rdns = self._rdns_by_mac(hosts)
         by_mac, out = {}, []
         for h in hosts:
             mac = h["mac"]
@@ -1665,13 +1685,13 @@ class Api:
             else:
                 out.append({"kind": "ip", "key": h["ip"], "mac": mac, "shared": bool(mac),
                             "ips": [h], "first_seen": h["first_seen"], "last_seen": h["last_seen"],
-                            "dhcp": None, "name": names.get(("ip", h["ip"]))})
+                            "dhcp": None, "rdns": h["rdns"], "name": names.get(("ip", h["ip"]))})
         for mac, hs in by_mac.items():
             hs.sort(key=lambda h: (":" in h["ip"], -(h["last_seen"] or 0)))
             out.append({"kind": "mac", "key": mac, "mac": mac, "shared": False, "ips": hs,
                         "first_seen": min(h["first_seen"] or 0 for h in hs),
                         "last_seen": max(h["last_seen"] or 0 for h in hs),
-                        "dhcp": (macs.get(mac) or {}).get("dhcp_name"),
+                        "dhcp": (macs.get(mac) or {}).get("dhcp_name"), "rdns": mac_rdns.get(mac),
                         "name": names.get(("mac", mac)),
                         # Name, der noch an einer der IPs haengt (vor der MAC-Erkennung vergeben)
                         "ip_names": {h["ip"]: names[("ip", h["ip"])] for h in hs if ("ip", h["ip"]) in names}})
@@ -2910,6 +2930,7 @@ def main():
     conn = connect(cfg["db_path"])
     conn.executescript(SCHEMA)
     conn.executescript(anomaly.SCHEMA)
+    conn.executescript(rdns.SCHEMA)
     ctxflags.migrate(conn)
     conn.close()
     migrate_settings(cfg)
@@ -2935,6 +2956,8 @@ def main():
     if cfg.get("anomaly_detection", True):
         api.detector = anomaly.Detector(cfg, connect)
         api.detector.start()
+    if cfg["reverse_dns"]:
+        rdns.Resolver(cfg, connect).start()
     _DB_PATH[0] = cfg["db_path"]
     host = cfg["listen_host"]
 

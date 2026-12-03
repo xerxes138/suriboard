@@ -21,7 +21,9 @@ window.I18N_EN = {
   // ---- tabs / header
   "Übersicht": "Overview", "Alerts": "Alerts", "Signaturen": "Signatures", "Live": "Live", "Geräte": "Devices",
   "Fingerprints": "Fingerprints", "Anomalien": "Anomalies", "Threat-Feeds": "Threat feeds", "Einstellungen": "Settings",
-  "Keine aktuellen Daten": "No current data", "Einlesen läuft": "Reading logs", "Suricata IPS": "Suricata IPS",
+  "Keine aktuellen Daten": "No current data", "Einlesen läuft": "Reading logs", "Suricata Dashboard": "Suricata Dashboard",
+  "Inoffizielles": "Unofficial", "kein Teil des": "not part of the", "Suricata-Projekts": "Suricata project",
+  "Inoffizielles Dashboard, kein Bestandteil des Suricata-Projekts und nicht mit der OISF verbunden.": "Unofficial dashboard, not part of the Suricata project and not affiliated with the OISF.",
   "Versionen passen nicht zusammen: Backend": "Versions do not match: backend", ", Frontend": ", frontend", ". Bitte": ". Please copy",
   "mit kopieren und den Dienst neu starten (": "as well and restart the service (", "alt (< 1.2.0)": "old (< 1.2.0)",
   "Logdatei nicht lesbar:": "Log file not readable:", "Pfade einstellen": "Set paths",
@@ -54,7 +56,7 @@ window.I18N_EN = {
   "hoch": "high", "mittel": "medium", "niedrig": "low", "blockiert": "blocked", "würde blockieren": "would block", "erlaubt": "allowed",
   "Blockliste": "Block list", "auffällig": "suspicious", "unbekannt": "unknown", "verbreitet": "common", "bekannter Dienst": "known service",
   "verbreitete Domain": "common domain", "lokal": "local", "bösartig": "malicious", "bekannt": "known", "Malware": "Malware",
-  "Gerät: {x}": "Device: {x}", "per MAC-Adresse": "by MAC address", "per IP-Adresse": "by IP address", "Hostname aus DHCP": "host name from DHCP",
+  "Gerät: {x}": "Device: {x}", "per MAC-Adresse": "by MAC address", "per IP-Adresse": "by IP address", "Hostname aus DHCP": "host name from DHCP", "Hostname aus Reverse DNS": "host name from reverse DNS",
   "Alerts dieser IP anzeigen": "Show alerts of this IP", "Hostname: {x}": "Host name: {x}",
   "private/lokale Adresse – kein Lookup": "private/local address – no lookup",
   "Auf keiner geladenen Liste, kein bekannter Dienst.": "Not on any loaded list, not a known service.",
@@ -214,7 +216,7 @@ window.I18N_EN = {
   // ---- devices
   "Name vergeben …": "Set a name …", "gespeichert": "saved", "„{x}“ gespeichert.": "“{x}” saved.",
   "Bitte MAC- oder IP-Adresse und Namen eingeben.": "Please enter a MAC or IP address and a name.",
-  "Eigene Namen erscheinen bei Alerts, in der Übersicht und in der Live-Ansicht. Ist die MAC-Adresse bekannt, hängt der Name an ihr und bleibt auch bei einer neuen IP erhalten.": "Your own names appear in alerts, the overview and the live view. If the MAC address is known, the name is tied to it and survives a new IP.",
+  "Eigene Namen erscheinen bei Alerts, in der Übersicht und in der Live-Ansicht. Ist die MAC-Adresse bekannt, hängt der Name an ihr und bleibt auch bei einer neuen IP erhalten. Ohne eigenen Namen wird der Hostname aus DHCP oder Reverse DNS angezeigt.": "Your own names appear in alerts, the overview and the live view. If the MAC address is known, the name is tied to it and survives a new IP. Without an own name, the host name from DHCP or reverse DNS is shown.",
   "Bisher wurden keine MAC-Adressen gesehen, deshalb hängen Namen vorerst an der IP-Adresse. Damit Suricata MAC-Adressen mitschreibt, in": "No MAC addresses seen so far, so names are tied to the IP address for now. To have Suricata log MAC addresses, set in",
   "setzen (ab Suricata 7) und Suricata neu starten. Auch": "(Suricata 7+) and restart Suricata. Also",
   "-Events liefern MAC-Adresse und Hostname, wenn der Sensor die DHCP-Anfragen sieht.": " events provide MAC address and host name if the sensor sees the DHCP requests.",

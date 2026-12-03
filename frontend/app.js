@@ -68,7 +68,7 @@
     { h: 168, label: "7 Tage" }, { h: 720, label: "30 Tage" },
   ];
   const REFRESH_MS = 30000;
-  const FRONTEND_VERSION = "1.12.0";
+  const FRONTEND_VERSION = "1.13.0";
 
   async function api(path, opts) {
     const r = await fetch(path, { credentials: "same-origin", ...(opts || {}) });
@@ -391,7 +391,7 @@
   function DevName({ ip }) {
     const d = useDevName(ip);
     if (!d) return null;
-    return html`<span class=${"devname" + (d[1] === "dhcp" ? " dhcp" : "")} title=${T("Gerät: {x}", { x: d[0] }) + " (" + tr(NAME_SRC[d[1]] || d[1]) + ")"}>${d[0]}</span>`;
+    return html`<span class=${"devname" + (d[1] === "dhcp" || d[1] === "rdns" ? " dhcp" : "")} title=${T("Gerät: {x}", { x: d[0] }) + " (" + tr(NAME_SRC[d[1]] || d[1]) + ")"}>${d[0]}</span>`;
   }
 
   function Endpoint({ ip, port, onIp }) {
@@ -1639,7 +1639,7 @@ outputs:
   const MAC_INPUT_RE = /^[0-9a-f]{2}([:-]?)[0-9a-f]{2}(\1[0-9a-f]{2}){4}$/i;
   // zweites Bit des ersten Oktetts = lokal verwaltet (zufaellige/private WLAN-MAC)
   const isRandomMac = (mac) => !!mac && /^.[26ae]/i.test(mac);
-  const NAME_SRC = { mac: "per MAC-Adresse", ip: "per IP-Adresse", dhcp: "Hostname aus DHCP" };
+  const NAME_SRC = { mac: "per MAC-Adresse", ip: "per IP-Adresse", dhcp: "Hostname aus DHCP", rdns: "Hostname aus Reverse DNS" };
 
   function saveDeviceName(kind, key, name, extra) {
     return api("/api/devices", {
@@ -1685,7 +1685,7 @@ outputs:
     const s = q.trim().toLowerCase();
     const list = data && data.devices.filter((d) => {
       if (onlyNamed && !d.name) return false;
-      return !s || [d.name, d.dhcp, d.mac, ...d.ips.map((h) => h.ip)].some((x) => x && x.toLowerCase().includes(s));
+      return !s || [d.name, d.dhcp, d.rdns, d.mac, ...d.ips.map((h) => h.ip)].some((x) => x && x.toLowerCase().includes(s));
     });
     const add = async (e) => {
       e.preventDefault();
@@ -1706,7 +1706,8 @@ outputs:
         <div class="card-head"><div>
           <h2>Geräte</h2>
           <div class="sub">Eigene Namen erscheinen bei Alerts, in der Übersicht und in der Live-Ansicht.
-            Ist die MAC-Adresse bekannt, hängt der Name an ihr und bleibt auch bei einer neuen IP erhalten.</div>
+            Ist die MAC-Adresse bekannt, hängt der Name an ihr und bleibt auch bei einer neuen IP erhalten.
+            Ohne eigenen Namen wird der Hostname aus DHCP oder Reverse DNS angezeigt.</div>
         </div></div>
         ${error && html`<div class="err">${error}</div>`}
         ${data && !data.has_macs && html`<div class="err">
@@ -1730,9 +1731,9 @@ outputs:
             return html`<tr key=${d.kind + d.key}>
               <td class="dev-name">
                 <${NameEditor} kind=${d.kind} k=${d.key} value=${d.name} onSaved=${changed}
-                  placeholder=${ipName ? ipName + " " + T("(per IP)") : d.dhcp ? d.dhcp + " (DHCP)" : T("Name vergeben …")}
+                  placeholder=${ipName ? ipName + " " + T("(per IP)") : d.dhcp ? d.dhcp + " (DHCP)" : d.rdns ? d.rdns + " (DNS)" : T("Name vergeben …")}
                   extra=${d.kind === "mac" ? { replace_ip_names: true } : null} />
-                <div class="cat">${d.kind === "mac" ? "gilt für die MAC-Adresse" : "gilt für die IP-Adresse"}${d.dhcp && d.name ? " · DHCP: " + d.dhcp : ""}</div>
+                <div class="cat">${d.kind === "mac" ? "gilt für die MAC-Adresse" : "gilt für die IP-Adresse"}${d.dhcp && d.name ? " · DHCP: " + d.dhcp : ""}${d.rdns && (d.name || d.dhcp) && d.rdns !== d.dhcp ? " · DNS: " + d.rdns : ""}</div>
                 ${d.ip_names && Object.entries(d.ip_names).map(([ip, n]) => html`<div key=${ip} class="cat dev-oldname">
                   ${d.name ? "Nicht mehr verwendet: " : "Bisher: "}„${n}“ per IP ${ip}${" · "}<button class="link" onClick=${() => saveDeviceName("ip", ip, "").then(changed)}>entfernen</button></div>`)}
               </td>
@@ -2812,7 +2813,7 @@ outputs:
         const own = node.name_source === "mac" || node.name_source === "ip";
         return html`<div class="live-name">
           <${NameEditor} kind=${byMac ? "mac" : "ip"} k=${byMac ? node.mac : node.id} value=${own ? node.name : ""}
-            placeholder=${node.name ? node.name + " (DHCP)" : T("Name vergeben …")} onSaved=${reload}
+            placeholder=${node.name ? node.name + (node.name_source === "rdns" ? " (DNS)" : " (DHCP)") : T("Name vergeben …")} onSaved=${reload}
             extra=${byMac ? { replace_ip_names: true } : null} />
           <div class="cat">${byMac ? "Der Name gilt für diese MAC-Adresse, auch wenn sich die IP ändert." : node.shared ? "Geteilte MAC (Router?) – der Name gilt für diese IP." : "Keine MAC bekannt – der Name gilt für diese IP."}</div>
         </div>`;
@@ -3018,7 +3019,10 @@ outputs:
       (status.files.fast_log.used && status.files.fast_log.error));
     return html`<${AdminCtx.Provider} value=${isAdmin}><${DevCtx.Provider} value=${devCtx}>
       <header><div class="bar">
-        <div class="brand"><i class=${"dot" + (stale ? " stale" : "")} title=${stale ? "Keine aktuellen Daten" : "Einlesen läuft"}></i>Suricata IPS</div>
+        <div class="brand"><i class=${"dot" + (stale ? " stale" : "")} title=${stale ? "Keine aktuellen Daten" : "Einlesen läuft"}></i>
+          <div><div class="brand-sub">Inoffizielles</div>Suricata Dashboard
+            <div class="brand-sub">kein Teil des <a href="https://suricata.io/" target="_blank" rel="noopener noreferrer">Suricata-Projekts</a></div>
+          </div></div>
         <nav>${tabs.map(([id, label, count]) => html`
           <button key=${id} class=${"tab" + (tab === id ? " active" : "")} onClick=${() => { if (id === "alerts") setFilter({}); setTab(id); }}>
             ${label}${count ? html`<span class="count">${count > 999 ? "999+" : count}</span>` : null}
@@ -3065,6 +3069,8 @@ outputs:
         ${tab === "status" && html`<${StatusPage} tick=${tick} />`}
         ${tab === "settings" && isAdmin && html`<${SettingsPage} refresh=${refresh} me=${me} restoreReq=${restoreReq} />`}
       </main>
+      <footer>Inoffizielles Dashboard, kein Bestandteil des Suricata-Projekts und nicht mit der OISF verbunden.
+        ${" "}<a href="https://suricata.io/" target="_blank" rel="noopener noreferrer">suricata.io</a></footer>
       ${pwOpen && html`<${PasswordModal} me=${me} onClose=${() => setPwOpen(false)}
         onDone=${() => setPwOpen(false)} />`}
       </${DevCtx.Provider}></${AdminCtx.Provider}>`;

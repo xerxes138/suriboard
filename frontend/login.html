@@ -13,7 +13,7 @@
 <body class="login-page">
   <main class="login-wrap">
     <form class="card login-card" id="f" autocomplete="on">
-      <div class="login-top"><div class="brand"><i class="dot"></i>Suricata IPS</div>
+      <div class="login-top"><div class="brand"><i class="dot"></i>Suricata Dashboard</div>
         <button type="button" class="icon-btn lang-btn" id="lang"></button></div>
       <h1 data-t="Anmelden">Anmelden</h1>
       <div class="field">
@@ -29,11 +29,15 @@
       <button class="btn primary login-btn" id="b" type="submit" data-t="Anmelden">Anmelden</button>
       <p class="login-hint" id="h" hidden data-t="Die Verbindung ist nicht verschlüsselt. Passwörter lassen sich im Netz mitlesen – aktiviere HTTPS unter Einstellungen.">Die Verbindung ist nicht verschlüsselt. Passwörter lassen sich im Netz mitlesen – aktiviere HTTPS unter Einstellungen.</p>
     </form>
+    <footer><span data-t="Inoffizielles Dashboard, kein Bestandteil des Suricata-Projekts und nicht mit der OISF verbunden.">Inoffizielles Dashboard, kein Bestandteil des Suricata-Projekts und nicht mit der OISF verbunden.</span>
+      <a href="https://suricata.io/" target="_blank" rel="noopener noreferrer">suricata.io</a></footer>
   </main>
   <script>
     (function () {
       // Language: same setting as the dashboard (localStorage "lang"), default from the browser language
       var EN = {
+        "Inoffizielles Dashboard, kein Bestandteil des Suricata-Projekts und nicht mit der OISF verbunden.":
+          "Unofficial dashboard, not part of the Suricata project and not affiliated with the OISF.",
         "Anmelden": "Log in", "Benutzername": "User name", "Passwort": "Password",
         "Angemeldet bleiben (30 Tage)": "Stay logged in (30 days)",
         "Die Verbindung ist nicht verschlüsselt. Passwörter lassen sich im Netz mitlesen – aktiviere HTTPS unter Einstellungen.":

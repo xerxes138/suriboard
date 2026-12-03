@@ -2,6 +2,8 @@
 
 A lightweight web dashboard for Suricata (IPS/IDS) on a Raspberry Pi, similar in spirit to Pi-hole.
 
+> **Unofficial project:** this dashboard is not part of the [Suricata](https://suricata.io/) project and is not affiliated with or endorsed by the Open Information Security Foundation (OISF). Suricata itself is not included and has to be installed separately.
+
 - **Backend:** Python 3, standard library only (no `pip install`). It reads `eve.json` and `fast.log` incrementally every few seconds, aggregates the data in SQLite and serves a JSON API.
 - **Frontend:** React (with htm instead of JSX) and Chart.js. All libraries are bundled in `frontend/vendor/`, so there is **no build step**. Only the Pi itself needs internet access, to download threat feeds (optional, see below).
 - **Language:** the web interface is available in German and English. The **EN/DE** button at the top right (also on the login page) switches the language; on first visit the browser language decides. The choice is stored per browser. UI labels are quoted below in German with the English label where it helps. Command line tools and log messages are in German.
@@ -57,7 +59,8 @@ A lightweight web dashboard for Suricata (IPS/IDS) on a Raspberry Pi, similar in
 - **Devices („Geräte“):** your own names for local devices. They appear in alerts, top lists, alert details and the live view, where a device can also be named directly in the detail panel.
   - If the **MAC address** is known, the name is tied to it. It survives a new IP from DHCP and applies to all of the device's addresses, including IPv6. Without a MAC the name is tied to the IP.
   - MAC addresses come from the `ether` field in eve.json (set `ethernet: yes` for the `eve-log` in `suricata.yaml`, Suricata 7+) and from DHCP events, which also provide the host name the device reports itself. That name is shown as long as no own name is set.
-  - Priority: name of the MAC > name of the IP > DHCP host name.
+  - Devices without a DHCP host name get their name from **reverse DNS**. The dashboard asks the DNS server of the machine it runs on, so that should be the one that knows your local names (usually the router or Pi-hole). Automatically generated names such as `PC-192-168-178-20` are ignored. Can be turned off with `"reverse_dns": false`.
+  - Priority: name of the MAC > name of the IP > DHCP host name > reverse DNS.
   - Devices can also be added by hand via MAC or IP before they first appear.
 - **Anomalies („Anomalien“):** the dashboard learns the normal behaviour of every local device and warns about significant deviations, e.g. data exfiltration, scans, new destination countries or services. See [Anomaly detection](#anomaly-detection).
 - **Fingerprints:** all TLS/QUIC fingerprints seen (JA3, JA3S, JA4, JA4S), checked against public lists. See [TLS fingerprints](#tls-fingerprints-ja3--ja4).
@@ -371,6 +374,7 @@ The shipped configuration is called `config.example.json`, so copying the progra
 | `http_redirect` | `true` | With HTTPS active, `listen_port` redirects to HTTPS |
 | `https_cert` / `https_key` | `data/tls/cert.pem` / `key.pem` | Certificate and private key (PEM) |
 | `https_self_signed` | `true` | Generate missing files as a self-signed certificate |
+| `reverse_dns` | `true` | Look up names of local devices via reverse DNS |
 | `anomaly_detection` | `true` | Behaviour profiles and anomaly warnings |
 | `anomaly_learning_days` | `7` | Learning phase per device in days (at least 3 active days) |
 | `anomaly_notify_url` | `""` | Optional: send new warnings via HTTP POST (e.g. ntfy.sh) |
@@ -421,6 +425,7 @@ backend/tls.py              HTTPS, self-signed certificate, redirect
 backend/userdata.py         export/import and automatic backup of user data, database backup
 backend/anomaly.py          behaviour profiles of local devices and anomaly detection
 backend/ctxflags.py         harmless marks with context (signature only for certain peers)
+backend/rdns.py             names of local devices via reverse DNS
 backend/rules.py            own blocking rules: build, read/write local.rules, check suricata.yaml, reload
 frontend/index.html         entry point
 frontend/login.html         login page

@@ -65,6 +65,8 @@ header {
 }
 .brand { font-weight: 650; font-size: 16px; display: flex; align-items: center; gap: 8px; }
 .brand .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--good); }
+.brand > div { line-height: 1.25; }
+.brand-sub { font-weight: 400; font-size: 12px; line-height: 1.2; color: var(--text-2); }
 .brand .dot.stale { background: var(--warning); }
 nav { display: flex; gap: 2px; flex-wrap: wrap; }
 .tab, .seg button {
@@ -370,8 +372,11 @@ table.devices td { vertical-align: top; }
 .dev-oldname { margin-top: 2px; } .dev-oldname .link { font-size: 12px; }
 .endpoint .devname { max-width: 120px; }
 
+footer { max-width: 1400px; margin: 0 auto; padding: 4px 16px 20px; text-align: center; font-size: 12px; color: var(--muted); }
+.login-wrap footer { max-width: 392px; padding-top: 16px; }
+
 /* ---------- Anmeldung ---------- */
-.login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 16px; }
+.login-wrap { min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 16px; }
 .login-card { width: 360px; max-width: 100%; padding: 24px; }
 .login-card .brand { margin-bottom: 14px; }
 .login-card h1 { font-size: 20px; margin: 0 0 4px; }
