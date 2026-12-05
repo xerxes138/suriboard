@@ -47,7 +47,7 @@ import rules as rulesmod
 import ctxflags
 import rdns
 
-VERSION = "1.14.0"
+VERSION = "1.15.0"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.dirname(BASE_DIR)
@@ -1189,6 +1189,7 @@ def compact_rep(a):
         rank=a.get("rank"),
         name=a["names"][0]["name"] if a["names"] else None,
         asn=("AS%d %s" % (asn["asn"], asn["short"] or asn["name"])) if asn else None,
+        cc=(asn.get("country") or None) if asn else None,
         reasons=[r["text"] for r in a["reasons"]],
         doh=a.get("doh", False),
     )
@@ -1205,6 +1206,8 @@ class Api:
         self._rep_cache = {}
         self._rep_lock = threading.Lock()
         self._live_cache = {}
+        self._live_new = {}     # (dev, kind, item) -> (geprueft, first_seen oder None)
+        self._live_dev = {}     # ip -> (geprueft, Geraeteschluessel, Geraet lange genug bekannt)
         self._dev_cache = (0, None)
         self.runtime = {}   # https_active, https_error (von main gesetzt)
         self.auth = None    # von main gesetzt
@@ -1966,8 +1969,72 @@ class Api:
                 rep = compact_rep(self.intel.assess_ip(n["id"], [{"name": x} for x in ns]))
                 cache[n["id"]] = (now, live_ns, ns, rep)
                 n["names"], n["rep"] = list(ns), rep
+        self._mark_new(snap)
+        events, seq = self.ingestor.live.events_since(int(q.get("since", ["-1"])[0]))
+        for ev in events:
+            ev["dname"] = (dm.get(ev["device"]) or {}).get("name")
+        snap["events"], snap["seq"] = events, seq
         snap["interval"] = 1
         return snap
+
+    LIVE_NEW_WINDOW = 86400       # "neu" = zum ersten Mal in den letzten 24 Stunden
+    LIVE_NEW_MIN_AGE = 2 * 86400  # Geraet muss so lange bekannt sein, sonst ist alles neu
+
+    def _mark_new(self, snap):
+        """Kanten markieren, ueber die ein Geraet eine Domain oder ein Land zum ersten Mal
+        kontaktiert (laut Verhaltensprofil, Tabelle dev_seen)."""
+        if not self.cfg.get("anomaly_detection", True):
+            return
+        now = time.time()
+        nodes = {n["id"]: n for n in snap["nodes"]}
+        todo = []
+        for e in snap["edges"]:
+            if e["dir"] == "in":
+                continue
+            peer = nodes.get(e["peer"]) or {}
+            doms = []
+            for nm in e["names"] + e["queries"] + (peer.get("names") or [])[:1]:
+                b = anomaly.base_domain(nm)
+                if b and b not in doms:
+                    doms.append(b)
+            items = [("domain", d) for d in doms[:8]]
+            cc = (peer.get("rep") or {}).get("cc")
+            if peer.get("kind") == "remote" and cc:
+                items.append(("country", cc))
+            if items:
+                todo.append((e, items))
+        if not todo:
+            return
+        cache, devs = self._live_new, self._live_dev
+        if len(cache) > 20000:
+            cache.clear()
+        if len(devs) > 5000:
+            devs.clear()
+        with self.db() as c:
+            for e, items in todo:
+                hit = devs.get(e["device"])
+                if not hit or now - hit[0] > 300:
+                    key = anomaly.dev_for_ip(c, e["device"])
+                    row = c.execute("SELECT first_seen FROM dev_meta WHERE dev=?", (key,)).fetchone()
+                    old = bool(row and row["first_seen"] and row["first_seen"] < now - self.LIVE_NEW_MIN_AGE)
+                    hit = devs[e["device"]] = (now, key, old)
+                _, key, old = hit
+                if not old:
+                    continue
+                new = []
+                for kind, item in items:
+                    k = (key, kind, item)
+                    h = cache.get(k)
+                    # bekannte Eintraege lange merken, noch unbekannte bald erneut nachsehen
+                    if not h or now - h[0] > (600 if h[1] and h[1] < now - self.LIVE_NEW_WINDOW else 30):
+                        row = c.execute("SELECT first_seen FROM dev_seen WHERE dev=? AND kind=? AND item=?",
+                                        k).fetchone()
+                        h = cache[k] = (now, row["first_seen"] if row else None)
+                    first = h[1]
+                    if first is None or first >= now - self.LIVE_NEW_WINDOW:
+                        new.append({"kind": kind, "item": item, "first": first or int(now)})
+                if new:
+                    e["new"] = new
 
     # --- Anomalieerkennung ----------------------------------------------------
 

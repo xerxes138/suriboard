@@ -9,6 +9,10 @@ alle poll_interval_seconds.
 Knoten: lokale Geraete (private Adressen) und ihre Gegenstellen. Geraetenamen
 und MAC-Adressen ergaenzt die API (Tabellen hosts/macs/device_names).
 Kante:  Geraet <-> Gegenstelle, zusammengefasst ueber alle Ports/Flows.
+
+Dazu ein Ereignisprotokoll fuer den Ticker neben dem Graphen: neue Verbindungen
+und neue Alerts, jeweils mit fortlaufender Nummer (seq), damit der Browser nur
+die seit der letzten Abfrage abholt.
 """
 
 import ipaddress
@@ -25,6 +29,8 @@ ALERT_HOLD = 120         # s: Verbindungen mit Alert bleiben mindestens so lange
 MAX_CONNS = 5000
 MAX_PER_DEVICE = 40
 MAX_EDGES = 400
+MAX_EVENTS = 600         # Ticker-Eintraege im Speicher
+FIRST_EVENTS = 150       # so viele bekommt ein Browser beim ersten Abruf
 
 # Event-Typen, die als Anwendungsprotokoll taugen
 APP_EVENTS = {"dns", "tls", "http", "http2", "ssh", "smb", "ftp", "smtp", "quic", "dhcp", "ntp",
@@ -79,7 +85,7 @@ def _port(v):
 
 class Conn:
     __slots__ = ("device", "peer", "dir", "first", "last", "bytes", "flows", "events",
-                 "services", "names", "queries", "alerts", "alert_last", "open")
+                 "services", "names", "queries", "alerts", "alert_last", "open", "ev")
 
     def __init__(self, device, peer, d, now):
         self.device, self.peer, self.dir = device, peer, d
@@ -91,6 +97,7 @@ class Conn:
         self.alerts = {}       # sid -> dict
         self.alert_last = 0
         self.open = True       # False sobald ein flow-Event das Ende meldet
+        self.ev = None         # Ticker-Eintrag "neue Verbindung" (Name wird nachgetragen)
 
 
 def _trim(d, n):
@@ -109,6 +116,8 @@ class LiveTracker:
         self.rate = deque(maxlen=30)   # (zeit, events) fuer Events/s
         self.counter = 0
         self.rep_cache = {}
+        self.events = deque(maxlen=MAX_EVENTS)
+        self.seq = 0
 
     # --- Zustand ---------------------------------------------------------------
 
@@ -116,6 +125,15 @@ class LiveTracker:
         return time.time() - self.last_request < LIVE_TIMEOUT
 
     # --- Einspeisen (aus dem Ingest-Thread) ------------------------------------
+
+    def _event(self, kind, c, now, **kw):
+        """Ticker-Eintrag anlegen (Lock wird vom Aufrufer gehalten)."""
+        self.seq += 1
+        ev = {"seq": self.seq, "t": round(now, 1), "type": kind, "device": c.device, "peer": c.peer,
+              "dir": c.dir, "pkind": addr_kind(c.peer)}
+        ev.update(kw)
+        self.events.append(ev)
+        return ev
 
     def tick(self, n):
         """Am Ende jedes Ingest-Zyklus: Rate merken und aufraeumen."""
@@ -168,7 +186,8 @@ class LiveTracker:
             self.counter += 1
             key = (device, peer)
             c = self.conns.get(key)
-            if c is None:
+            fresh = c is None
+            if fresh:
                 c = self.conns[key] = Conn(device, peer, d, now)
             c.last = now
             c.events += 1
@@ -181,6 +200,8 @@ class LiveTracker:
                 label += " " + str(port)
             c.services[label] = now
             _trim(c.services, 6)
+            if fresh:
+                c.ev = self._event("conn", c, now, service=label)
             if et == "flow":
                 f = ev.get("flow") or {}
                 c.flows += 1
@@ -202,6 +223,8 @@ class LiveTracker:
                 if q:
                     c.queries[q] = now
                     _trim(c.queries, 6)
+                    if c.ev is not None and "query" not in c.ev and now - c.ev["t"] < 10:
+                        c.ev["query"] = q
             elif et == "alert":
                 self._conn_name(c, (ev.get("tls") or {}).get("sni") or (ev.get("http") or {}).get("hostname"), now)
                 a = ev.get("alert") or {}
@@ -214,6 +237,8 @@ class LiveTracker:
         if name:
             c.names[name] = now
             _trim(c.names, 4)
+            if c.ev is not None and "name" not in c.ev and now - c.ev["t"] < 30:
+                c.ev["name"] = name
 
     def _alert(self, c, sid, sig, sev, action, primary, now):
         a = c.alerts.get(sid)
@@ -222,6 +247,9 @@ class LiveTracker:
                 return
             a = c.alerts[sid] = {"sid": sid, "signature": sig, "severity": sev,
                                  "action": action, "count": 0}
+            self._event("alert", c, now, sid=sid, signature=sig, severity=sev, action=action or "allowed",
+                        service=next(iter(sorted(c.services, key=c.services.get, reverse=True)), None),
+                        name=next(iter(sorted(c.names, key=c.names.get, reverse=True)), None))
         if primary or not a["count"]:
             a["count"] += 1
         a["last"] = now
@@ -250,6 +278,7 @@ class LiveTracker:
                 c = self.conns[key] = Conn(device, peer, d, now)
                 if a.get("proto"):
                     c.services[a["proto"].upper()] = now
+                c.ev = self._event("conn", c, now, service=a.get("proto", "").upper() or None)
             c.last = now
             self._alert(c, a["sid"], a["signature"], a["severity"], a.get("action"),
                         primary=not self.alerts_from_eve, now=now)
@@ -261,6 +290,15 @@ class LiveTracker:
             return 0
         (t0, n0), (t1, n1) = self.rate[0], self.rate[-1]
         return round((n1 - n0) / (t1 - t0), 1) if t1 > t0 else 0
+
+    def events_since(self, since):
+        """Ticker-Eintraege mit seq > since (since < 0: die letzten FIRST_EVENTS)."""
+        with self.lock:
+            if since < 0 or since > self.seq:
+                out = list(self.events)[-FIRST_EVENTS:]
+            else:
+                out = [e for e in self.events if e["seq"] > since][-MAX_EVENTS:]
+            return [dict(e) for e in out], self.seq
 
     def snapshot(self, hold, alerts_only=False, show_lan=True, show_groups=True):
         now = time.time()

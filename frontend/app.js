@@ -68,7 +68,7 @@
     { h: 168, label: "7 Tage" }, { h: 720, label: "30 Tage" },
   ];
   const REFRESH_MS = 30000;
-  const FRONTEND_VERSION = "1.14.0";
+  const FRONTEND_VERSION = "1.15.0";
 
   async function api(path, opts) {
     const r = await fetch(path, { credentials: "same-origin", ...(opts || {}) });
@@ -2704,8 +2704,26 @@ outputs:
   // ------------------------------------------------------------------ Live-Ansicht
 
   const LIVE_HOLDS = [[10, "10 s"], [15, "15 s"], [30, "30 s"], [60, "1 Min"], [120, "2 Min"], [300, "5 Min"]];
+  const LIVE_MODES = [["graph", "Graph"], ["columns", "Spalten"], ["table", "Tabelle"]];
+  const TICK_FILTERS = [["all", "Alle"], ["new", "Neu"], ["alerts", "Alerts"]];
   const FADE_MS = 700;
+  const HISTORY_MAX = 300;   // so viele Abrufe (= Sekunden) lassen sich zurueckspulen
+  const TICK_MAX = 600;
   const trunc = (s, n) => (s && s.length > n ? s.slice(0, n - 1) + "…" : s || "");
+
+  // Registrierte Domain, vereinfacht wie im Backend: api.eu.example.com -> example.com, x.bbc.co.uk -> bbc.co.uk
+  const SLD2 = new Set(["co", "com", "net", "org", "gov", "ac", "edu", "or", "ne", "go", "gv"]);
+  function baseDomain(name) {
+    const n = (name || "").toLowerCase().replace(/\.$/, "");
+    if (!n || n.indexOf(".") < 0 || n.indexOf(":") >= 0 || /^[\d.]+$/.test(n)) return null;
+    const p = n.split(".");
+    if (p.length >= 3 && p[p.length - 1].length === 2 && SLD2.has(p[p.length - 2])) return p.slice(-3).join(".");
+    return p.slice(-2).join(".");
+  }
+  const isDnsService = (s) => /^M?DNS\b/.test(s || "");
+  const isDnsEdge = (e) => e.services.length > 0 && e.services.every(isDnsService);
+  const VERDICT_RANK = { malicious: 0, suspicious: 1, unknown: 2, popular: 3, known: 4, local: 5 };
+  const newText = (list) => list.map((x) => (x.kind === "country" ? T("Land {x}", { x: x.item }) : x.item)).join(", ");
 
   // Text an der Kante: letzte DNS-Anfrage bzw. TLS-SNI / HTTP-Host dieser Verbindung
   function edgeLabel(e) {
@@ -2720,13 +2738,86 @@ outputs:
 
   function nodeTitle(n) {
     if (!n) return "";
+    if (n.bundle) return n.bundle.domain;
     if (n.kind === "device") return n.name || n.id;
     if (n.kind === "group") return n.name;
     return (n.names && n.names[0]) || (n.rep && n.rep.name) || n.id;
   }
 
-  // Kraftbasierter Graph auf einem Canvas (ohne Bibliothek). Haelt eigene Knoten-
-  // objekte, damit Positionen zwischen den sekuendlichen Updates erhalten bleiben.
+  function nodeMatches(n, q) {
+    if (!q || !n) return false;
+    const hay = [n.id, n.name, n.mac, n.vendor, n.bundle && n.bundle.domain, ...(n.names || []),
+      ...(n.bundle ? n.bundle.members : []), n.rep && n.rep.asn, n.rep && n.rep.cc].filter(Boolean).join(" ").toLowerCase();
+    return hay.indexOf(q) >= 0;
+  }
+
+  // Angezeigte Fassung eines Snapshots: DNS-Kanten ausblenden und Gegenstellen derselben
+  // Domain zu einem Knoten buendeln. Gegenstellen mit Alert oder schlechter Bewertung und
+  // aufgeklappte Domains bleiben einzeln. alias: IP -> Knoten, in dem sie steckt.
+  function buildView(snap, { bundle, hideDns, expanded }) {
+    if (!snap) return null;
+    let edges = hideDns ? snap.edges.filter((e) => !isDnsEdge(e)) : snap.edges;
+    const used = new Set();
+    for (const e of edges) { used.add(e.device); used.add(e.peer); }
+    let nodes = snap.nodes.filter((n) => used.has(n.id));
+    const alias = {};
+    if (bundle) {
+      const alertPeers = new Set(edges.filter((e) => e.alerts.length).map((e) => e.peer));
+      const groups = new Map();
+      for (const n of nodes) {
+        if (n.kind !== "remote" || alertPeers.has(n.id)) continue;
+        if (n.rep && (n.rep.verdict === "malicious" || n.rep.verdict === "suspicious")) continue;
+        const t = nodeTitle(n);
+        const dom = t !== n.id ? baseDomain(t) : null;
+        if (!dom || expanded.has(dom)) continue;
+        if (!groups.has(dom)) groups.set(dom, []);
+        groups.get(dom).push(n);
+      }
+      const out = [];
+      for (const [dom, list] of groups) {
+        if (list.length < 2) continue;
+        let rep = null;
+        for (const n of list) {
+          if (n.rep && (!rep || (VERDICT_RANK[n.rep.verdict] ?? 9) < (VERDICT_RANK[rep.verdict] ?? 9))) rep = n.rep;
+        }
+        const id = "dom:" + dom;
+        out.push({ id, kind: "remote", bundle: { domain: dom, members: list.map((n) => n.id) },
+          names: [...new Set(list.flatMap((n) => n.names || []))].slice(0, 12), rep });
+        for (const n of list) alias[n.id] = id;
+      }
+      if (out.length) {
+        nodes = nodes.filter((n) => !alias[n.id]).concat(out);
+        const merged = new Map(), rest = [];
+        for (const e of edges) {
+          const p = alias[e.peer];
+          if (!p) { rest.push(e); continue; }
+          const id = e.device + ">" + p;
+          const m = merged.get(id);
+          if (!m) {
+            merged.set(id, { ...e, id, peer: p, services: [...e.services], names: [...e.names], queries: [...e.queries],
+              alerts: [...e.alerts], new: e.new ? [...e.new] : undefined, members: [e.peer] });
+            continue;
+          }
+          m.members.push(e.peer);
+          m.first = Math.min(m.first, e.first); m.last = Math.max(m.last, e.last);
+          m.open = m.open || e.open; m.bytes += e.bytes; m.flows += e.flows; m.events += e.events;
+          if (e.dir !== "in") m.dir = e.dir;
+          for (const k of ["services", "names", "queries"]) for (const x of e[k]) if (!m[k].includes(x)) m[k].push(x);
+          m.alerts.push(...e.alerts);
+          for (const x of e.new || []) {
+            if (!m.new) m.new = [];
+            if (!m.new.some((y) => y.kind === x.kind && y.item === x.item)) m.new.push(x);
+          }
+        }
+        edges = rest.concat([...merged.values()]);
+      }
+    }
+    return { ...snap, nodes, edges, alias };
+  }
+
+  // Graph auf einem Canvas (ohne Bibliothek): kraftbasiert oder in zwei Spalten
+  // (Geraete links, Gegenstellen rechts). Haelt eigene Knotenobjekte, damit
+  // Positionen zwischen den sekuendlichen Updates erhalten bleiben.
   class LiveGraph {
     constructor(canvas, cb) {
       this.cv = canvas; this.ctx = canvas.getContext("2d"); this.cb = cb;
@@ -2734,7 +2825,8 @@ outputs:
       this.view = { x: 0, y: 0, k: 1 };
       this.autoFit = true;   // Ausschnitt folgt dem Graphen, bis der Nutzer selbst zoomt/verschiebt
       this.heat = 1; this.hover = null; this.selected = null; this.drag = null;
-      this.snapNow = 0; this.snapAt = 0;
+      this.layout = "force"; this.scroll = 0;
+      this.query = ""; this.matches = new Set();
       this.setColors();
       this.resize();
       this.ro = new ResizeObserver(() => this.resize());
@@ -2751,7 +2843,7 @@ outputs:
         page: v("--surface"), edge: v("--axis"), device: v("--accent"), group: v("--series-7"),
         malicious: v("--critical"), suspicious: v("--serious"), known: v("--good"),
         popular: v("--series-1"), unknown: v("--series-other"), local: v("--accent"),
-        alert: v("--critical"), warn: v("--warning"),
+        alert: v("--critical"), warn: v("--warning"), first: v("--first-text"),
       };
     }
     resize() {
@@ -2759,19 +2851,56 @@ outputs:
       this.w = r.width; this.h = r.height; this.dpr = dpr;
       this.cv.width = Math.round(r.width * dpr); this.cv.height = Math.round(r.height * dpr);
     }
-    resetView() { this.autoFit = true; this.heat = Math.max(this.heat, 0.3); }
+    resetView() { this.autoFit = true; this.scroll = 0; this.heat = Math.max(this.heat, 0.3); }
+    setLayout(l) {
+      if (l === this.layout) return;
+      this.layout = l; this.autoFit = true; this.scroll = 0; this.heat = 1;
+      if (l === "columns") this.place();
+    }
+    setSearch(q) { this.query = q; this.updateMatches(); }
+    updateMatches() {
+      this.matches = new Set();
+      if (!this.query) return;
+      for (const n of this.nodes.values()) if (!n.gone && nodeMatches(n.d, this.query)) this.matches.add(n.id);
+    }
+    // Auswahl = Fokusmodus: Nachbarschaft hervorheben und den Ausschnitt darauf einstellen
+    select(id) {
+      if (id === this.selected) return;
+      this.selected = id; this.autoFit = true; this.scroll = 0;
+    }
+    near(id) {
+      const s = new Set();
+      if (!id) return s;
+      s.add(id);
+      for (const g of this.edges.values()) if (!g.gone && (g.s === id || g.t === id)) { s.add(g.s); s.add(g.t); }
+      return s;
+    }
     fit() {
+      const cols = this.layout === "columns";
+      const sel = this.selected && this.nodes.has(this.selected) && !this.nodes.get(this.selected).gone ? this.near(this.selected) : null;
       let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
       for (const n of this.nodes.values()) {
-        if (n.gone) continue;
-        x0 = Math.min(x0, n.x - 70); x1 = Math.max(x1, n.x + 70);
-        y0 = Math.min(y0, n.y - 20); y1 = Math.max(y1, n.y + 50);
+        if (n.gone || (sel && !sel.has(n.id))) continue;
+        // Platz fuer die Beschriftungen (in Spalten seitlich, sonst darunter)
+        const [l, r] = cols ? (n.d && n.d.kind === "device" ? [190, 30] : [30, 230]) : [70, 70];
+        x0 = Math.min(x0, n.x - l); x1 = Math.max(x1, n.x + r);
+        y0 = Math.min(y0, n.y - 20); y1 = Math.max(y1, n.y + (cols ? 20 : 50));
       }
-      if (x0 === Infinity) return;
+      const W = this.w - 40, H = this.h - 60;
+      if (x0 === Infinity || W <= 0 || H <= 0) return;
       const v = this.view;
-      const k = Math.max(0.3, Math.min(1.4, (this.w - 40) / (x1 - x0), (this.h - 60) / (y1 - y0)));
-      const tx = -((x0 + x1) / 2) * k, ty = -((y0 + y1) / 2) * k - 10;
-      v.k += (k - v.k) * 0.06; v.x += (tx - v.x) * 0.06; v.y += (ty - v.y) * 0.06;
+      let k = Math.max(0.3, Math.min(1.4, W / (x1 - x0), H / (y1 - y0)));
+      let ty = -((y0 + y1) / 2) * k - 10;
+      if (cols) {
+        const kr = Math.min(0.75, W / (x1 - x0));
+        if (k < kr) {   // zu hoch fuer lesbare Schrift: Breite einpassen und senkrecht blaettern
+          k = kr;
+          this.scroll = Math.max(0, Math.min((y1 - y0) - H / k, this.scroll));
+          ty = 30 - this.h / 2 - (y0 + this.scroll) * k;
+        } else this.scroll = 0;
+      }
+      const tx = -((x0 + x1) / 2) * k, s = cols ? 0.15 : 0.06;
+      v.k += (k - v.k) * s; v.x += (tx - v.x) * s; v.y += (ty - v.y) * s;
     }
     zoom(f, cx, cy) {
       this.autoFit = false;
@@ -2784,7 +2913,6 @@ outputs:
 
     update(snap) {
       const now = performance.now();
-      this.snapNow = snap.now; this.snapAt = now;
       const seenN = new Set(), seenE = new Set();
       const deg = {};
       for (const e of snap.edges) { deg[e.device] = (deg[e.device] || 0) + 1; deg[e.peer] = (deg[e.peer] || 0) + 1; }
@@ -2797,7 +2925,7 @@ outputs:
           const anchor = e && this.nodes.get(e.device === d.id ? e.peer : e.device);
           const a = Math.random() * Math.PI * 2, r = anchor ? 40 : 60 + Math.random() * 80;
           n = { id: d.id, x: (anchor ? anchor.x : 0) + Math.cos(a) * r, y: (anchor ? anchor.y : 0) + Math.sin(a) * r,
-            vx: 0, vy: 0, alpha: 0, born: now };
+            vx: 0, vy: 0, alpha: 0, born: now, fresh: true };
           this.nodes.set(d.id, n);
           this.heat = Math.max(this.heat, 0.5);
         }
@@ -2816,22 +2944,63 @@ outputs:
       }
       for (const n of this.nodes.values()) {
         if (!seenN.has(n.id) && !n.gone) n.gone = now;
-        n.alert = false;
+        n.alert = false; n.alertSig = null; n.svc = null; n.newItems = null;
       }
       for (const g of this.edges.values()) if (!seenE.has(g.id) && !g.gone) g.gone = now;
-      for (const n of this.nodes.values()) { n.alertSig = null; n.svc = null; }
       for (const g of this.edges.values()) {
         if (g.gone) continue;
         const a = this.nodes.get(g.s), b = this.nodes.get(g.t);
         if (b && !b.svc) b.svc = g.d.services[0];
+        if (b && g.d.new && b.d && b.d.kind !== "device") {   // DNS-Anfragen ueber den Router: Ticker/Detail genuegen
+          b.newItems = b.newItems || [];
+          for (const x of g.d.new) if (!b.newItems.some((y) => y.kind === x.kind && y.item === x.item)) b.newItems.push(x);
+        }
         if (!g.alert) continue;
         if (a) a.alert = true;
         if (b) { b.alert = true; if (!b.alertSig) b.alertSig = g.d.alerts[0].signature; }
       }
+      if (this.layout === "columns") this.place();
+      for (const n of this.nodes.values()) {
+        if (n.fresh && this.layout === "columns" && n.tx != null) { n.x = n.tx; n.y = n.ty; }
+        n.fresh = false;
+      }
+      this.updateMatches();
     }
 
-    // --- Simulation -----------------------------------------------------------
+    // --- Layout ---------------------------------------------------------------
+    // Spalten: Geraete links (alphabetisch), Gegenstellen rechts, sortiert nach der
+    // mittleren Position ihrer Geraete. So kreuzen sich moeglichst wenige Kanten.
+    place() {
+      const live = [...this.nodes.values()].filter((n) => !n.gone && n.d);
+      const title = (n) => nodeTitle(n.d).toLowerCase();
+      const devs = live.filter((n) => n.d.kind === "device").sort((a, b) => title(a).localeCompare(title(b)));
+      const idx = new Map(devs.map((n, i) => [n.id, i]));
+      const acc = new Map();
+      for (const g of this.edges.values()) {
+        if (g.gone) continue;
+        for (const [o, d] of [[g.t, g.s], [g.s, g.t]]) {
+          if (idx.has(o) || !idx.has(d)) continue;
+          const a = acc.get(o) || [0, 0];
+          a[0] += idx.get(d); a[1]++; acc.set(o, a);
+        }
+      }
+      const bary = (n) => { const a = acc.get(n.id); return a ? a[0] / a[1] : 1e9; };
+      const others = live.filter((n) => n.d.kind !== "device")
+        .sort((a, b) => bary(a) - bary(b) || title(a).localeCompare(title(b)));
+      const ROW = 30, gap = Math.max(48, Math.min(160, (others.length * ROW) / Math.max(1, devs.length)));
+      const cx = Math.max(200, Math.min(420, (this.w - 480) / 2));   // breiter Canvas: Spalten weiter auseinander
+      devs.forEach((n, i) => { n.tx = -cx; n.ty = (i - (devs.length - 1) / 2) * gap; });
+      others.forEach((n, i) => { n.tx = cx; n.ty = (i - (others.length - 1) / 2) * ROW; });
+    }
+
     step() {
+      if (this.layout === "columns") {
+        for (const n of this.nodes.values()) {
+          if (n.tx == null) continue;
+          n.x += (n.tx - n.x) * 0.12; n.y += (n.ty - n.y) * 0.12;
+        }
+        return;
+      }
       const nodes = [...this.nodes.values()];
       if (this.heat < 0.004 && !this.drag) return;
       const k = this.heat;
@@ -2874,6 +3043,7 @@ outputs:
     nodeRadius(n) {
       if (!n.d) return 5;
       if (n.d.kind === "device") return 10 + Math.min(6, Math.sqrt(n.deg || 0));
+      if (n.d.bundle) return 8 + Math.min(4, Math.sqrt(n.d.bundle.members.length));
       return 6;
     }
     nodeColor(n) {
@@ -2882,7 +3052,7 @@ outputs:
       if (d.kind === "group") return c.group;
       return c[(d.rep && d.rep.verdict) || "unknown"] || c.unknown;
     }
-    frame(t) {
+    frame() {
       this.raf = requestAnimationFrame(this.frame);
       if (document.hidden) return;
       this.step();
@@ -2890,43 +3060,57 @@ outputs:
       // ein- und ausblenden
       for (const [id, n] of this.nodes) {
         n.alpha = n.gone ? Math.max(0, 1 - (now - n.gone) / FADE_MS) : Math.min(1, (now - n.born) / FADE_MS);
-        if (n.gone && n.alpha <= 0) { this.nodes.delete(id); if (this.selected === id) this.cb.onSelect(null); }
+        if (n.gone && n.alpha <= 0) { this.nodes.delete(id); if (this.selected === id) { this.selected = null; this.cb.onSelect(null); } }
       }
       for (const [id, g] of this.edges) {
         g.alpha = g.gone ? Math.max(0, 1 - (now - g.gone) / FADE_MS) : Math.min(1, g.alpha + 0.06);
         if (g.gone && g.alpha <= 0) this.edges.delete(id);
       }
-      if (this.autoFit) this.fit();
+      if (this.autoFit && this.w > 0) this.fit();
       this.draw(now);
+    }
+    // Kontrollpunkt fuer gebogene Kanten (LAN-Kanten in der Geraetespalte), sonst null
+    curve(a, b) {
+      if (this.layout !== "columns" || !a.d || !b.d || a.d.kind !== "device" || b.d.kind !== "device") return null;
+      return { x: Math.min(a.x, b.x) - 40 - Math.abs(a.y - b.y) * 0.3, y: (a.y + b.y) / 2 };
     }
     draw(now) {
       const ctx = this.ctx, c = this.col, v = this.view, dpr = this.dpr;
+      const cols = this.layout === "columns";
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, this.w, this.h);
       ctx.translate(this.w / 2 + v.x, this.h / 2 + v.y);
       ctx.scale(v.k, v.k);
-      const focus = this.hover || this.selected;
-      const near = new Set();
-      if (focus) for (const g of this.edges.values()) if (g.s === focus || g.t === focus) { near.add(g.s); near.add(g.t); }
+      const sel = this.selected && this.nodes.has(this.selected) ? this.selected : null;
+      const focus = this.hover || sel;
+      const near = this.near(focus);
+      // Fokusmodus (Auswahl) blendet den Rest fast aus, Hover nur etwas
+      const other = this.hover && this.hover !== sel ? 0.25 : 0.07;
+      const searching = !focus && this.matches.size > 0;
       const pulse = 0.5 + 0.5 * Math.sin(now / 250);
 
       // Kanten
       for (const g of this.edges.values()) {
         const a = this.nodes.get(g.s), b = this.nodes.get(g.t);
         if (!a || !b) continue;
-        const dim = focus && !(g.s === focus || g.t === focus) ? 0.25 : 1;
+        const dim = focus ? (g.s === focus || g.t === focus ? 1 : other)
+          : searching && !this.matches.has(g.s) && !this.matches.has(g.t) ? 0.35 : 1;
         const flash = Math.max(0, 1 - (now - g.flash) / 1500);
         const bytes = (g.d && g.d.bytes) || 0;
+        const cp = this.curve(a, b);
         ctx.globalAlpha = g.alpha * dim * (g.d && !g.d.open ? 0.55 : 0.9);
         ctx.strokeStyle = g.alert ? c.alert : flash > 0 ? c.device : c.edge;
         ctx.lineWidth = (1 + Math.min(4, Math.log10(1 + bytes) / 2) + flash * 1.5) / Math.sqrt(v.k);
         ctx.setLineDash(g.d && g.d.dir === "in" ? [5, 4] : []);
-        ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(a.x, a.y);
+        if (cp) ctx.quadraticCurveTo(cp.x, cp.y, b.x, b.y); else ctx.lineTo(b.x, b.y);
+        ctx.stroke();
         if (flash > 0 && g.d && g.d.open) {   // laufender Punkt = gerade aktiv
-          const p = ((now - g.flash) / 1500);
-          const fromPeer = g.d.dir === "in";
-          const x = fromPeer ? b.x + (a.x - b.x) * p : a.x + (b.x - a.x) * p;
-          const y = fromPeer ? b.y + (a.y - b.y) * p : a.y + (b.y - a.y) * p;
+          let p = (now - g.flash) / 1500;
+          if (g.d.dir === "in") p = 1 - p;
+          const q = 1 - p;
+          const x = cp ? q * q * a.x + 2 * q * p * cp.x + p * p * b.x : a.x + (b.x - a.x) * p;
+          const y = cp ? q * q * a.y + 2 * q * p * cp.y + p * p * b.y : a.y + (b.y - a.y) * p;
           ctx.fillStyle = g.alert ? c.alert : c.device;
           ctx.beginPath(); ctx.arc(x, y, 2.5, 0, Math.PI * 2); ctx.fill();
         }
@@ -2938,7 +3122,7 @@ outputs:
       const labels = [];
       for (const n of this.nodes.values()) {
         const d = n.d || {}, r = this.nodeRadius(n);
-        const dim = focus && !near.has(n.id) && n.id !== focus ? 0.3 : 1;
+        const dim = focus ? (near.has(n.id) ? 1 : other) : searching && !this.matches.has(n.id) ? 0.35 : 1;
         ctx.globalAlpha = n.alpha * dim;
         if (n.alert) {
           ctx.strokeStyle = c.alert; ctx.lineWidth = 2;
@@ -2946,7 +3130,16 @@ outputs:
           ctx.beginPath(); ctx.arc(n.x, n.y, r + 4 + pulse * 3, 0, Math.PI * 2); ctx.stroke();
           ctx.globalAlpha = n.alpha * dim;
         }
+        if (this.matches.has(n.id)) {   // Suchtreffer
+          ctx.strokeStyle = c.text; ctx.lineWidth = 2;
+          ctx.beginPath(); ctx.arc(n.x, n.y, r + 5, 0, Math.PI * 2); ctx.stroke();
+        }
         ctx.fillStyle = this.nodeColor(n);
+        if (d.bundle) {   // gebuendelt: angedeuteter Stapel
+          ctx.globalAlpha = n.alpha * dim * 0.35;
+          ctx.beginPath(); ctx.arc(n.x + 3, n.y - 3, r, 0, Math.PI * 2); ctx.fill();
+          ctx.globalAlpha = n.alpha * dim;
+        }
         ctx.beginPath();
         if (d.kind === "group") {   // Raute fuer Multicast/Broadcast
           ctx.moveTo(n.x, n.y - r - 1); ctx.lineTo(n.x + r + 1, n.y); ctx.lineTo(n.x, n.y + r + 1); ctx.lineTo(n.x - r - 1, n.y); ctx.closePath();
@@ -2955,66 +3148,84 @@ outputs:
         ctx.lineWidth = n.id === this.selected ? 3 : 1.5;
         ctx.strokeStyle = n.id === this.selected ? c.text : c.surface;
         ctx.stroke();
-        if (d.kind === "device") {
+        if (d.kind === "device" || d.bundle) {
           ctx.fillStyle = "#fff"; ctx.font = "600 10px system-ui, sans-serif";
           ctx.textAlign = "center"; ctx.textBaseline = "middle";
-          ctx.fillText(String(n.deg || ""), n.x, n.y + 0.5);
+          ctx.fillText(String(d.bundle ? d.bundle.members.length : n.deg || ""), n.x, n.y + 0.5);
         }
-        const show = !many || d.kind === "device" || n.alert || n.id === focus || near.has(n.id) ||
-          (d.rep && (d.rep.verdict === "malicious" || d.rep.verdict === "suspicious"));
+        if (n.newItems) {   // zum ersten Mal kontaktiert
+          ctx.fillStyle = c.warn; ctx.strokeStyle = c.surface; ctx.lineWidth = 1.5;
+          ctx.beginPath(); ctx.arc(n.x + r * 0.8, n.y - r * 0.8, 4, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        }
+        const show = dim > 0.2 && (!many || d.kind === "device" || n.alert || n.newItems || n.id === focus ||
+          near.has(n.id) || this.matches.has(n.id) ||
+          (d.rep && (d.rep.verdict === "malicious" || d.rep.verdict === "suspicious")));
         if (show && n.alpha > 0.05) {
-          const prio = n.id === focus ? 0 : n.alert ? 1 : d.kind === "device" ? 2 : near.has(n.id) ? 3 : 4;
+          const prio = n.id === focus ? 0 : n.alert ? 1 : n.newItems || this.matches.has(n.id) ? 1.5
+            : d.kind === "device" ? 2 : near.has(n.id) ? 3 : 4;
           labels.push([n, r, dim, prio]);
         }
       }
       labels.sort((a, b) => a[3] - b[3]);
       const placed = [], drawnTitle = new Map();
       // Beschriftungen zuletzt, damit sie ueber den Kanten liegen
-      ctx.textAlign = "center"; ctx.textBaseline = "top";
+      ctx.textBaseline = "top";
+      const LH = 13;
       for (const [n, r, dim, prio] of labels) {
         const d = n.d || {}, lines = [];
         const dev = d.kind === "device";
         lines.push([trunc(nodeTitle(d), 30), dev ? "600 12px" : "500 11px", c.text]);
         if (n.alertSig) lines.push(["⚠ " + trunc(n.alertSig, 38), "600 11px", c.alert]);
+        if (n.newItems) lines.push(["★ " + T("neu: {x}", { x: trunc(newText(n.newItems), 34) }), "600 10px", c.first]);
         let sub = "";
         if (dev) sub = d.name ? d.id : (d.hidden ? T("+{n} weitere", { n: d.hidden }) : "");
+        else if (d.bundle) sub = [T("{n} Gegenstellen", { n: d.bundle.members.length }), n.svc].filter(Boolean).join(" · ");
         else {
-          const svc = n.svc;
           const rep = d.rep && d.rep.verdict !== "unknown" && d.rep.verdict !== "local" ? repText(d.rep) : (d.rep && d.rep.asn) || "";
-          sub = [svc, rep && rep !== nodeTitle(d) ? trunc(rep, 26) : ""].filter(Boolean).join(" · ");
+          sub = [n.svc, rep && rep !== nodeTitle(d) ? trunc(tr(rep), 26) : "", d.rep && d.rep.cc].filter(Boolean).join(" · ");
         }
         if (sub) lines.push([sub, "400 10px", c.muted]);
-        // ueberdeckt die Beschriftung eine schon gezeichnete? Dann nur den Titel bzw. gar nichts
+        // ueberdeckt die Beschriftung eine schon gezeichnete? Dann nur Titel (+ Warnung) bzw. gar nichts
         let bw = 0;
         for (const [txt, font] of lines) { ctx.font = font + " system-ui, sans-serif"; bw = Math.max(bw, ctx.measureText(txt).width); }
-        const box = (cnt) => ({ x0: n.x - bw / 2 - 2, x1: n.x + bw / 2 + 2, y0: n.y + r + 3, y1: n.y + r + 4 + cnt * 13 });
+        const side = cols ? (dev ? "left" : "right") : "below";
+        const box = (cnt) => {
+          const hh = cnt * LH;
+          if (side === "below") return { x0: n.x - bw / 2 - 2, x1: n.x + bw / 2 + 2, y0: n.y + r + 3, y1: n.y + r + 4 + hh };
+          const y0 = n.y - hh / 2 - 1;
+          return side === "left" ? { x0: n.x - r - 8 - bw, x1: n.x - r - 4, y0, y1: y0 + hh + 1 }
+            : { x0: n.x + r + 4, x1: n.x + r + 8 + bw, y0, y1: y0 + hh + 1 };
+        };
         const hit = (b) => placed.some((p) => b.x0 < p.x1 && b.x1 > p.x0 && b.y0 < p.y1 && b.y1 > p.y0);
         let bx = box(lines.length);
         if (prio > 0 && hit(bx)) {
-          lines.length = n.alertSig ? 2 : 1; bx = box(lines.length);
+          lines.length = 1 + (n.alertSig ? 1 : 0) + (n.newItems && !n.alertSig ? 1 : 0); bx = box(lines.length);
           if (prio > 2 && hit(bx)) continue;
         }
         placed.push(bx);
         drawnTitle.set(n.id, nodeTitle(d));
-        let y = n.y + r + 4;
+        ctx.textAlign = side === "below" ? "center" : side === "left" ? "right" : "left";
+        const ax = side === "below" ? n.x : side === "left" ? bx.x1 - 2 : bx.x0 + 2;
+        let y = bx.y0 + 1;
         for (const [txt, font, color] of lines) {
           ctx.font = font + " system-ui, sans-serif";
           const w = ctx.measureText(txt).width;
+          const lx = side === "below" ? ax - w / 2 : side === "left" ? ax - w : ax;
           ctx.globalAlpha = n.alpha * dim * 0.8;
           ctx.fillStyle = c.surface;
-          ctx.fillRect(n.x - w / 2 - 2, y - 1, w + 4, 13);
+          ctx.fillRect(lx - 2, y - 1, w + 4, LH);
           ctx.globalAlpha = n.alpha * dim;
           ctx.fillStyle = color;
-          ctx.fillText(txt, n.x, y);
-          y += 13;
+          ctx.fillText(txt, ax, y);
+          y += LH;
         }
       }
-      this.drawEdgeLabels(now, focus, many, placed, drawnTitle);
+      this.drawEdgeLabels(now, focus, many || cols, placed, drawnTitle, other);
       ctx.globalAlpha = 1;
     }
 
     // Kantentexte nach den Knoten: niedrigere Prioritaet, weichen Beschriftungen aus
-    drawEdgeLabels(now, focus, many, placed, drawnTitle) {
+    drawEdgeLabels(now, focus, onlyFocus, placed, drawnTitle, other) {
       const ctx = this.ctx, c = this.col;
       ctx.font = "400 10px system-ui, sans-serif";
       ctx.textAlign = "center"; ctx.textBaseline = "middle";
@@ -3024,7 +3235,7 @@ outputs:
         const a = this.nodes.get(g.s), b = this.nodes.get(g.t);
         if (!a || !b) continue;
         const isFocus = focus && (g.s === focus || g.t === focus);
-        if (many && !isFocus) continue;
+        if ((onlyFocus || (focus && other < 0.1)) && !isFocus) continue;
         // steht genau dieser Name schon am Zielpunkt, nicht doppelt schreiben
         if (g.label.name && drawnTitle.get(g.t) === g.label.name && !isFocus) continue;
         list.push([g, a, b, isFocus]);
@@ -3043,22 +3254,26 @@ outputs:
       list.sort((x, y) => (y[3] - x[3]) || (y[0].labelAt - x[0].labelAt));
       for (const [g, a, b, isFocus] of list) {
         const w = ctx.measureText(g.label.text).width;
+        const cp = this.curve(a, b);
         let x, y, bx = null;
         for (const t of [0.5, 0.33, 0.67]) {   // Mitte, sonst ein Drittel weiter
-          x = a.x + (b.x - a.x) * t; y = a.y + (b.y - a.y) * t;
+          const q = 1 - t;
+          x = cp ? q * q * a.x + 2 * q * t * cp.x + t * t * b.x : a.x + (b.x - a.x) * t;
+          y = cp ? q * q * a.y + 2 * q * t * cp.y + t * t * b.y : a.y + (b.y - a.y) * t;
           const cand = { x0: x - w / 2 - 3, x1: x + w / 2 + 3, y0: y - 7, y1: y + 7 };
           if (!hit(isFocus ? forFocus : all, cand)) { bx = cand; break; }
         }
         if (!bx) continue;
         all.push(bx); forFocus.push(bx);
-        const dim = focus && !isFocus ? 0.3 : 1;
+        const dim = focus && !isFocus ? 0.3
+          : !focus && this.matches.size && !this.matches.has(g.s) && !this.matches.has(g.t) ? 0.35 : 1;
         const fresh = Math.max(0, 1 - (now - g.labelAt) / 2500);   // neue Anfrage: kurz hervorheben
         ctx.globalAlpha = g.alpha * dim * 0.85;
         ctx.fillStyle = c.surface;
         ctx.fillRect(bx.x0, bx.y0, bx.x1 - bx.x0, bx.y1 - bx.y0);
         ctx.globalAlpha = g.alpha * dim;
         ctx.fillStyle = g.alert ? c.alert : fresh > 0 ? c.device : c.text2;
-        ctx.fillText(g.label.text, x, y + 0.5);
+        ctx.fillText(g.label.text, (bx.x0 + bx.x1) / 2, (bx.y0 + bx.y1) / 2 + 0.5);
       }
     }
 
@@ -3082,7 +3297,9 @@ outputs:
       this.h_down = (ev) => {
         const p = this.toWorld(ev), n = this.pick(p);
         try { cv.setPointerCapture(ev.pointerId); } catch (e) { /* z. B. synthetische Events */ }
-        this.drag = { node: n, sx: p.sx, sy: p.sy, vx: this.view.x, vy: this.view.y, moved: false };
+        // in Spalten werden Knoten nicht verschoben, Ziehen blaettert
+        this.drag = { node: this.layout === "columns" ? null : n, hit: n, sx: p.sx, sy: p.sy,
+          vx: this.view.x, vy: this.view.y, scroll: this.scroll, moved: false };
       };
       this.h_move = (ev) => {
         const p = this.toWorld(ev);
@@ -3090,24 +3307,34 @@ outputs:
           const dr = this.drag;
           if (Math.abs(p.sx - dr.sx) + Math.abs(p.sy - dr.sy) > 4) dr.moved = true;
           if (dr.node) { dr.node.x = p.x; dr.node.y = p.y; this.heat = Math.max(this.heat, 0.3); }
+          else if (dr.moved && this.layout === "columns" && this.autoFit) this.scroll = dr.scroll - (p.sy - dr.sy) / this.view.k;
           else if (dr.moved) { this.autoFit = false; this.view.x = dr.vx + p.sx - dr.sx; this.view.y = dr.vy + p.sy - dr.sy; }
           return;
         }
-        const n = this.pick(p), id = n ? n.id : null;
+        const n = this.pick(p);
         cv.style.cursor = n ? "pointer" : "grab";
-        if (id !== this.hover) { this.hover = id; }
+        this.hover = n ? n.id : null;
       };
       this.h_up = () => {
         const dr = this.drag; this.drag = null;
         if (dr && !dr.moved) {
-          this.selected = dr.node ? dr.node.id : null;
-          this.cb.onSelect(this.selected);
+          const id = dr.hit ? dr.hit.id : null;
+          this.select(id);
+          this.cb.onSelect(id);
         }
+      };
+      this.h_dbl = (ev) => {
+        const n = this.pick(this.toWorld(ev));
+        if (n && this.cb.onOpen) this.cb.onOpen(n.id);
       };
       this.h_leave = () => { this.hover = null; };
       this.h_wheel = (ev) => {
         ev.preventDefault();
         const p = this.toWorld(ev);
+        if (this.layout === "columns" && !ev.ctrlKey) {   // in Spalten: Rad blaettert, Strg+Rad zoomt
+          if (this.autoFit) this.scroll += ev.deltaY / this.view.k; else this.view.y -= ev.deltaY;
+          return;
+        }
         this.zoom(ev.deltaY < 0 ? 1.15 : 1 / 1.15, p.sx, p.sy);
       };
       cv.addEventListener("pointerdown", this.h_down);
@@ -3115,6 +3342,7 @@ outputs:
       cv.addEventListener("pointerup", this.h_up);
       cv.addEventListener("pointercancel", this.h_up);
       cv.addEventListener("pointerleave", this.h_leave);
+      cv.addEventListener("dblclick", this.h_dbl);
       cv.addEventListener("wheel", this.h_wheel, { passive: false });
     }
     unbind() {
@@ -3124,25 +3352,48 @@ outputs:
       cv.removeEventListener("pointerup", this.h_up);
       cv.removeEventListener("pointercancel", this.h_up);
       cv.removeEventListener("pointerleave", this.h_leave);
+      cv.removeEventListener("dblclick", this.h_dbl);
       cv.removeEventListener("wheel", this.h_wheel);
     }
   }
 
-  function LiveDetail({ id, snap, onClose, goAlerts }) {
+  function Sparkline({ values }) {
+    if (!values || values.length < 2) return null;
+    const W = 64, H = 16, max = Math.max(1, ...values);
+    const pts = values.map((v, i) => (i / (values.length - 1)) * W + "," + (H - 1 - (v / max) * (H - 2))).join(" ");
+    return html`<svg class="spark" width=${W} height=${H} viewBox=${"0 0 " + W + " " + H} aria-hidden="true">
+      <polyline points=${pts} fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" /></svg>`;
+  }
+
+  function NewList({ items }) {
+    if (!items || !items.length) return null;
+    return html`<div class="live-new"><b>★ Zum ersten Mal kontaktiert</b>
+      ${items.map((x, i) => html`<div key=${i} class="cat">${x.kind === "country" ? T("Land {x}", { x: x.item }) : x.item}
+        · ${T("zuerst {x}", { x: fmtTime(x.first, true) })}</div>`)}</div>`;
+  }
+
+  function LiveDetail({ id, view, snap, onClose, goAlerts, expanded, setExpanded }) {
     const { reload } = React.useContext(DevCtx);
-    const node = snap && snap.nodes.find((n) => n.id === id);
+    const inView = view && view.nodes.find((n) => n.id === id);
+    const src = inView ? view : snap;
+    const node = inView || (snap && snap.nodes.find((n) => n.id === id));
     if (!node) return html`<div class="live-side card"><div class="empty">Die Verbindung ist nicht mehr aktiv.</div>
       <button class="btn" onClick=${onClose}>schließen</button></div>`;
-    const edges = snap.edges.filter((e) => e.device === id || e.peer === id);
+    const edges = src.edges.filter((e) => e.device === id || e.peer === id);
     const dev = node.kind === "device";
     const totalBytes = edges.reduce((s, e) => s + e.bytes, 0);
     const alerts = edges.flatMap((e) => e.alerts.map((a) => ({ ...a, e })));
-    const kindLabel = dev ? "Lokales Gerät" : node.kind === "group" ? "Multicast / Broadcast" : "Gegenstelle";
+    const news = [];
+    for (const e of edges) for (const x of e.new || []) if (!news.some((y) => y.kind === x.kind && y.item === x.item)) news.push(x);
+    const dom = node.kind === "remote" && !node.bundle ? baseDomain(nodeTitle(node)) : null;
+    const kindLabel = dev ? "Lokales Gerät" : node.bundle ? "Gebündelte Gegenstellen" : node.kind === "group" ? "Multicast / Broadcast" : "Gegenstelle";
+    const toggle = (d, open) => { const s = new Set(expanded); if (open) s.add(d); else s.delete(d); setExpanded(s); };
+    const findNode = (ip) => src.nodes.find((n) => n.id === ip) || (snap && snap.nodes.find((n) => n.id === ip));
     return html`<div class="live-side card">
       <div class="card-head"><div>
         <div class="cat">${kindLabel}</div>
         <h2 class="live-title">${nodeTitle(node)}</h2>
-        <div class="mono cat">${[nodeTitle(node) !== node.id ? node.id : null, node.mac].filter(Boolean).join(" · ")}</div>
+        ${!node.bundle && html`<div class="mono cat">${[nodeTitle(node) !== node.id ? node.id : null, node.mac].filter(Boolean).join(" · ")}</div>`}
         ${node.vendor && html`<div class="cat">${node.vendor}</div>`}
       </div><button class="icon-btn" title="schließen" onClick=${onClose}>✕</button></div>
       ${dev && (() => {
@@ -3156,25 +3407,106 @@ outputs:
         </div>`;
       })()}
       ${node.rep && node.kind === "remote" && html`<div class="live-rep"><${RepBadge} r=${node.rep} />
-        ${node.rep.asn && html`<div class="cat">${node.rep.asn}</div>`}</div>`}
-      ${node.names && node.names.length > 1 && html`<div class="cat">Weitere Namen: ${node.names.slice(1).join(", ")}</div>`}
+        ${(node.rep.asn || node.rep.cc) && html`<div class="cat">${[node.rep.asn, node.rep.cc].filter(Boolean).join(" · ")}</div>`}</div>`}
+      ${node.bundle && html`<div class="live-bundle">
+        <div class="cat">${T("{n} Gegenstellen unter {d}", { n: node.bundle.members.length, d: node.bundle.domain })}</div>
+        <div class="live-members">${node.bundle.members.map((ip) => {
+          const m = findNode(ip);
+          return html`<div key=${ip}><span class="mono">${ip}</span> ${m && nodeTitle(m) !== ip ? html`<span class="cat">${trunc(nodeTitle(m), 40)}</span>` : null}</div>`;
+        })}</div>
+        <button class="btn" onClick=${() => toggle(node.bundle.domain, true)}>Einzeln anzeigen</button>
+      </div>`}
+      ${dom && expanded.has(dom) && html`<div class="actions"><button class="btn" onClick=${() => toggle(dom, false)}>${T("„{d}“ wieder bündeln", { d: dom })}</button></div>`}
+      ${!node.bundle && node.names && node.names.length > 1 && html`<div class="cat">Weitere Namen: ${node.names.slice(1).join(", ")}</div>`}
+      <${NewList} items=${news} />
       ${alerts.length > 0 && html`<div class="live-alerts">${alerts.map((a, i) => html`
         <div key=${i} class="live-alert"><b>⚠ ${a.signature}</b>
-          <div class="cat">SID ${a.sid} · Schwere ${a.severity} · ${a.count}× · ${a.action}${dev ? " · " + nodeTitle(snap.nodes.find((n) => n.id === a.e.peer)) : ""}</div></div>`)}</div>`}
+          <div class="cat">SID ${a.sid} · Schwere ${a.severity} · ${a.count}× · ${a.action}${dev ? " · " + nodeTitle(findNode(a.e.peer)) : ""}</div></div>`)}</div>`}
       <div class="cat live-sum">${edges.length} ${edges.length === 1 ? "Verbindung" : "Verbindungen"}${totalBytes ? " · " + T("{b} (beendete Flows)", { b: fmtBytes(totalBytes) }) : ""}${node.hidden ? " · " + T("+{n} weitere nicht angezeigt", { n: node.hidden }) : ""}</div>
       <div class="live-conns">${edges.map((e) => {
-        const other = snap.nodes.find((n) => n.id === (e.device === id ? e.peer : e.device));
+        const other = findNode(e.device === id ? e.peer : e.device);
         const arrow = e.dir === "in" ? (e.device === id ? "←" : "→") : (e.device === id ? "→" : "←");
         return html`<div key=${e.id} class="live-conn">
           <div><span class="live-arrow">${arrow}</span> <b>${trunc(nodeTitle(other), 40)}</b>
+            ${e.new && html` <span class="live-new-tag">★ neu</span>`}
             ${other && other.kind === "remote" && other.rep && !["unknown", "popular"].includes(other.rep.verdict) && html` <${RepBadge} r=${other.rep} />`}</div>
           <div class="cat">${e.services.join(", ")}${e.dir === "in" ? " · eingehend" : ""}${e.open ? " · aktiv" : " · beendet"} · seit ${fmtTime(e.first)}${e.flows ? " · " + T("{n} Flows, {b}", { n: e.flows, b: fmtBytes(e.bytes) }) : ""}</div>
           ${e.names.length > 0 && html`<div class="cat">Host: ${e.names.join(", ")}</div>`}
           ${e.queries.length > 0 && html`<div class="cat">DNS: ${e.queries.join(", ")}</div>`}
         </div>`;
       })}</div>
-      <div class="actions"><button class="btn" onClick=${() => goAlerts({ ip: id })}>Alerts zu ${dev ? "diesem Gerät" : "dieser IP"} →</button></div>
+      ${!node.bundle && html`<div class="actions"><button class="btn" onClick=${() => goAlerts({ ip: id })}>Alerts zu ${dev ? "diesem Gerät" : "dieser IP"} →</button></div>`}
     </div>`;
+  }
+
+  // Laufende Liste: neue Verbindungen und Alerts, neueste oben
+  function LiveTicker({ events, filter, setFilter, nodes, onPick }) {
+    return html`<div class="live-side card live-ticker">
+      <div class="card-head"><h2>Ereignisse</h2>
+        <div class="seg">${TICK_FILTERS.map(([k, l]) => html`<button key=${k} class=${filter === k ? "active" : ""} onClick=${() => setFilter(k)}>${l}</button>`)}</div></div>
+      ${!events.length && html`<div class="empty">${filter === "all" ? "Noch keine Ereignisse." : "Keine passenden Ereignisse."}</div>`}
+      <div class="tick-list">${events.map((ev) => {
+        const dn = nodes.get(ev.device), pn = nodes.get(ev.peer);
+        const dname = ev.dname || (dn && dn.name) || ev.device;
+        const ptitle = ev.name || (pn && nodeTitle(pn) !== ev.peer ? nodeTitle(pn) : null) || ev.peer;
+        const alert = ev.type === "alert";
+        return html`<div key=${ev.seq} class=${"tick-row" + (alert ? " alert" : ev.new ? " new" : "")} onClick=${() => onPick(ev)}
+            title=${ev.device + " ↔ " + ev.peer}>
+          <span class="tick-time">${fmtClock(ev.t)}</span>
+          <span class="tick-ico">${alert ? "⚠" : ev.new ? "★" : "•"}</span>
+          <div class="tick-body">
+            <div><b>${trunc(dname, 24)}</b> ${ev.dir === "in" ? "←" : "→"} ${trunc(ptitle, 40)}</div>
+            <div class="cat">${alert ? ev.signature : [ev.service, ev.query ? T("Anfrage {x}", { x: ev.query }) : null,
+              ev.new ? T("neu: {x}", { x: newText(ev.new) }) : null, ev.dir === "in" ? tr("eingehend") : null].filter(Boolean).join(" · ")}</div>
+          </div></div>`;
+      })}</div>
+    </div>`;
+  }
+
+  const LIVE_COLS = [
+    ["device", "Gerät"], ["peer", "Gegenstelle"], ["service", "Dienst"], ["last", "Zuletzt", "num"],
+    ["bytes", "Daten", "num"], ["state", "Status"],
+  ];
+
+  function LiveTable({ snap, query, hideDns, sel, onPick }) {
+    const [sort, setSort] = useState(["state", true]);
+    if (!snap) return null;
+    const nodes = new Map(snap.nodes.map((n) => [n.id, n]));
+    const title = (ip) => nodeTitle(nodes.get(ip)) || ip;
+    const score = (e) => (e.alerts.length ? 2 : 0) + (e.new ? 1 : 0);
+    const keyOf = {
+      device: (e) => title(e.device).toLowerCase(), peer: (e) => title(e.peer).toLowerCase(),
+      service: (e) => e.services[0] || "", last: (e) => e.last, bytes: (e) => e.bytes,
+      state: (e) => score(e) * 1e11 + e.last,
+    };
+    let rows = snap.edges.filter((e) => !(hideDns && isDnsEdge(e)));
+    if (query) rows = rows.filter((e) => nodeMatches(nodes.get(e.device), query) || nodeMatches(nodes.get(e.peer), query) ||
+      e.names.concat(e.queries).some((x) => x.indexOf(query) >= 0));
+    const [k, desc] = sort, f = keyOf[k];
+    rows = rows.slice().sort((a, b) => { const x = f(a), y = f(b); return (x < y ? -1 : x > y ? 1 : 0) * (desc ? -1 : 1); });
+    const click = (c) => setSort([c, sort[0] === c ? !sort[1] : c === "last" || c === "bytes" || c === "state"]);
+    return html`<div class="card live-table"><div class="table-wrap"><table>
+      <thead><tr>${LIVE_COLS.map(([c, l, cls]) => html`<th key=${c} class=${"sortable " + (cls || "")} onClick=${() => click(c)}>
+        ${l}${sort[0] === c ? (sort[1] ? " ▾" : " ▴") : ""}</th>`)}</tr></thead>
+      <tbody>${rows.map((e) => {
+        const p = nodes.get(e.peer) || {};
+        return html`<tr key=${e.id} class=${"clickable" + (e.alerts.length ? " has-alert" : e.new ? " is-new" : "") + (sel === e.peer || sel === e.device ? " selected" : "")}
+            onClick=${() => onPick(e.peer)}>
+          <td><b>${trunc(title(e.device), 28)}</b>${title(e.device) !== e.device ? html`<div class="cat mono">${e.device}</div>` : null}</td>
+          <td><span class="live-arrow">${e.dir === "in" ? "← " : "→ "}</span><b>${trunc(title(e.peer), 40)}</b>
+            ${p.kind === "remote" && p.rep && !["unknown", "popular"].includes(p.rep.verdict) && html` <${RepBadge} r=${p.rep} />`}
+            <div class="cat">${[title(e.peer) !== e.peer ? e.peer : null, p.rep && p.rep.asn, p.rep && p.rep.cc].filter(Boolean).join(" · ")}</div>
+            ${e.names.length > 1 && html`<div class="cat">Host: ${e.names.join(", ")}</div>`}
+            ${e.queries.length > 0 && html`<div class="cat">DNS: ${e.queries.join(", ")}</div>`}</td>
+          <td>${e.services.join(", ")}</td>
+          <td class="num nowrap">${fmtRel(Math.min(-1, Math.round(e.last - snap.now)))}</td>
+          <td class="num nowrap">${e.flows ? fmtBytes(e.bytes) : "–"}</td>
+          <td>${e.alerts.length > 0 && html`<div class="live-stat-alert">⚠ ${trunc(e.alerts[0].signature, 50)}</div>`}
+            ${e.new && html`<div class="live-new-tag">★ ${T("neu: {x}", { x: newText(e.new) })}</div>`}
+            <div class="cat">${e.open ? "aktiv" : "beendet"}${e.dir === "in" ? " · eingehend" : ""}</div></td>
+        </tr>`;
+      })}</tbody></table>
+      ${!rows.length && html`<div class="empty">Keine passenden Verbindungen.</div>`}</div></div>`;
   }
 
   function LivePage({ theme, goAlerts }) {
@@ -3183,34 +3515,57 @@ outputs:
     const [paused, setPaused] = useState(false);
     const [hold, setHold] = useState(Number(read("live_hold", "30")));
     const [opts, setOpts] = useState(() => { try { return JSON.parse(read("live_opts", "")) || {}; } catch (e) { return {}; } });
+    const [mode, setMode] = useState(read("live_mode", "graph"));
     const [snap, setSnap] = useState(null);
     const [error, setError] = useState(null);
     const [sel, setSel] = useState(null);
+    const [query, setQuery] = useState("");
+    const [expanded, setExpanded] = useState(() => new Set());
+    const [tickFilter, setTickFilter] = useState("all");
+    const [eps, setEps] = useState([]);
+    const [histIdx, setHistIdx] = useState(null);
     const canvas = useRef(null);
     const graph = useRef(null);
-    const o = { alerts: false, lan: true, groups: true, ...opts };
-    useEffect(() => { try { localStorage.setItem("live_hold", hold); localStorage.setItem("live_opts", JSON.stringify(opts)); } catch (e) {} }, [hold, opts]);
+    const hist = useRef([]);
+    const ticks = useRef([]);
+    const seq = useRef(-1);
+    const o = { alerts: false, lan: true, groups: true, bundle: true, dns: true, ...opts };
+    const q = query.trim().toLowerCase();
+    useEffect(() => {
+      try {
+        localStorage.setItem("live_hold", hold); localStorage.setItem("live_opts", JSON.stringify(opts));
+        localStorage.setItem("live_mode", mode);
+      } catch (e) {}
+    }, [hold, opts, mode]);
 
     useEffect(() => {
       if (!on) return;
-      const g = new LiveGraph(canvas.current, { onSelect: setSel });
+      const g = new LiveGraph(canvas.current, { onSelect: setSel, onOpen: (id) => {
+        if (id.startsWith("dom:")) setExpanded((s) => new Set(s).add(id.slice(4)));
+      } });
       graph.current = g;
-      return () => { g.destroy(); graph.current = null; setSnap(null); setSel(null); };
+      return () => {
+        g.destroy(); graph.current = null;
+        setSnap(null); setSel(null); setEps([]); setHistIdx(null);
+        hist.current = []; ticks.current = []; seq.current = -1;
+      };
     }, [on]);
-    useEffect(() => { if (graph.current) { graph.current.setColors(); } }, [theme]);
-    useEffect(() => { if (graph.current) graph.current.selected = sel; }, [sel]);
+    useEffect(() => { if (graph.current) graph.current.setColors(); }, [theme]);
+    useEffect(() => { if (graph.current) graph.current.select(sel); }, [sel]);
+    useEffect(() => { if (graph.current) graph.current.setLayout(mode === "columns" ? "columns" : "force"); }, [mode, on]);
+    useEffect(() => { if (graph.current) graph.current.setSearch(q); }, [q, on]);
 
     useEffect(() => {
       if (!on || paused) return;
       let alive = true, timer = null;
-      const q = `/api/live?hold=${hold}&alerts=${o.alerts ? 1 : 0}&lan=${o.lan ? 1 : 0}&groups=${o.groups ? 1 : 0}`;
+      const base = `/api/live?hold=${hold}&alerts=${o.alerts ? 1 : 0}&lan=${o.lan ? 1 : 0}&groups=${o.groups ? 1 : 0}`;
       const poll = async () => {
         if (!document.hidden) {
           try {
-            const s = await api(q);
+            const s = await api(base + "&since=" + seq.current);
             if (!alive) return;
+            ingest(s);
             setSnap(s); setError(null);
-            if (graph.current) graph.current.update(s);
           } catch (e) { if (alive) setError(e.message); }
         }
         if (alive) timer = setTimeout(poll, 1000);
@@ -3219,66 +3574,156 @@ outputs:
       return () => { alive = false; clearTimeout(timer); };
     }, [on, paused, hold, o.alerts, o.lan, o.groups]);
 
+    // Ticker fortschreiben und Namen bzw. "neu" aus den aktuellen Kanten nachtragen
+    function ingest(s) {
+      let list = ticks.current;
+      if (s.seq < seq.current) list = ticks.current = [];   // Dienst neu gestartet
+      seq.current = s.seq;
+      const { events, ...rest } = s;
+      for (const ev of events || []) list.push(ev);
+      if (list.length > TICK_MAX) list.splice(0, list.length - TICK_MAX);
+      const byId = new Map(s.edges.map((e) => [e.device + ">" + e.peer, e]));
+      for (const ev of list) {
+        const e = byId.get(ev.device + ">" + ev.peer);
+        if (!e) continue;
+        if (!ev.name && e.names[0]) ev.name = e.names[0];
+        if (e.new && ev.type === "conn") {
+          // nur, was zu diesem Ereignis passt (eine DNS-Kante sammelt die Anfragen vieler Domains)
+          const doms = [ev.name, ev.query].map(baseDomain).filter(Boolean);
+          const hit = e.new.filter((x) => (x.kind === "country" ? ev.pkind === "remote" : doms.includes(x.item)));
+          if (hit.length) ev.new = hit;
+        }
+      }
+      hist.current.push(rest);
+      if (hist.current.length > HISTORY_MAX) hist.current.shift();
+      setEps((h) => h.concat([s.eps]).slice(-60));
+    }
+
+    const shown = paused && histIdx != null && hist.current[histIdx] ? hist.current[histIdx] : snap;
+    const view = useMemo(() => buildView(shown, { bundle: o.bundle, hideDns: !o.dns, expanded }),
+      [shown, o.bundle, o.dns, expanded]);
+    useEffect(() => { if (graph.current && view) graph.current.update(view); }, [view]);
+
     const setOpt = (k) => (e) => setOpts({ ...opts, [k]: e.target.checked });
-    const devices = snap ? snap.nodes.filter((n) => n.kind === "device").length : 0;
-    const alertCount = snap ? snap.edges.filter((e) => e.alerts.length).length : 0;
+    const togglePause = () => {
+      if (!paused) setHistIdx(hist.current.length ? hist.current.length - 1 : null);
+      else setHistIdx(null);
+      setPaused(!paused);
+    };
+    const nodesById = useMemo(() => new Map(shown ? shown.nodes.map((n) => [n.id, n]) : []), [shown]);
+    const pick = (ip) => {
+      const id = view && view.alias[ip] ? view.alias[ip] : ip;
+      setSel(id);
+    };
+    const pickEvent = (ev) => {
+      const inView = view && (view.alias[ev.peer] || view.nodes.some((n) => n.id === ev.peer));
+      pick(inView || mode === "table" ? ev.peer : ev.device);
+    };
+    const searchEnter = (e) => {
+      if (e.key === "Escape") { setQuery(""); return; }
+      if (e.key !== "Enter" || !q || !view) return;
+      const hitN = view.nodes.find((n) => nodeMatches(n, q));
+      if (hitN) setSel(hitN.id);
+    };
+    const matchCount = q && view ? view.nodes.filter((n) => nodeMatches(n, q)).length : 0;
+
+    const ticker = shown ? ticks.current.filter((ev) => {
+      if (ev.t > shown.now + 0.5) return false;
+      if (tickFilter === "alerts" && ev.type !== "alert") return false;
+      if (tickFilter === "new" && !ev.new) return false;
+      if (ev.type === "conn") {
+        if (!o.dns && isDnsService(ev.service)) return false;
+        if (!o.lan && ev.dir === "lan") return false;
+        if (!o.groups && ev.pkind === "group") return false;
+        if (o.alerts) return false;
+      }
+      if (q && ![ev.device, ev.peer, ev.dname, ev.name, ev.query, ev.signature].some((x) => x && x.toLowerCase().indexOf(q) >= 0)) return false;
+      return true;
+    }).slice(-200).reverse() : [];
+
+    const devices = view ? view.nodes.filter((n) => n.kind === "device").length : 0;
+    const alertCount = shown ? shown.edges.filter((e) => e.alerts.length).length : 0;
+    const newCount = shown ? shown.edges.filter((e) => e.new).length : 0;
     const g = graph.current;
+    const hlen = hist.current.length;
 
     return html`<div>
       <div class="card live-bar">
         <label class="switch" title="Live-Ansicht ein/aus">
-          <input type="checkbox" checked=${on} onChange=${(e) => { setOn(e.target.checked); setPaused(false); }} />
+          <input type="checkbox" checked=${on} onChange=${(e) => { setOn(e.target.checked); setPaused(false); setHistIdx(null); }} />
           <span class="slider"></span><b>Live</b>
         </label>
-        ${on && html`<button class="btn" onClick=${() => setPaused(!paused)}>${paused ? "▶ weiter" : "❚❚ anhalten"}</button>`}
+        ${on && html`<button class="btn" onClick=${togglePause}>${paused ? "▶ weiter" : "❚❚ anhalten"}</button>`}
+        ${on && html`<div class="seg">${LIVE_MODES.map(([k, l]) => html`<button key=${k} class=${mode === k ? "active" : ""} onClick=${() => setMode(k)}>${l}</button>`)}</div>`}
+        ${on && html`<div class="live-search"><input type="search" value=${query} placeholder="Suchen: IP, Name, Domain …"
+          onInput=${(e) => setQuery(e.target.value)} onKeyDown=${searchEnter} />
+          ${q && html`<span class="cat">${T("{n} Treffer", { n: matchCount })}</span>`}</div>`}
+        <div class="spacer"></div>
+        ${on && snap && html`<div class="live-stats">
+          <span><b>${devices}</b> Geräte</span><span><b>${shown.edges.length}</b> Verbindungen</span>
+          ${alertCount > 0 && html`<span class="live-stat-alert"><b>⚠ ${alertCount}</b> mit Alert</span>`}
+          ${newCount > 0 && html`<span class="live-new-tag"><b>★ ${newCount}</b> neu</span>`}
+          <span class="live-eps"><${Sparkline} values=${eps} /><b>${fmtNum(shown.eps)}</b> Events/s</span>
+          <span class="cat">${paused ? T("angehalten · {t}", { t: fmtDateTime(shown.now) }) : fmtDateTime(shown.now)}</span></div>`}
         <div class="filters live-filters">
           <label>Haltezeit <select value=${hold} onChange=${(e) => setHold(Number(e.target.value))}>
             ${LIVE_HOLDS.map(([v, l]) => html`<option key=${v} value=${v}>${l}</option>`)}</select></label>
           <label><input type="checkbox" checked=${o.alerts} onChange=${setOpt("alerts")} /> nur Alerts</label>
           <label><input type="checkbox" checked=${o.lan} onChange=${setOpt("lan")} /> LAN-intern</label>
           <label><input type="checkbox" checked=${o.groups} onChange=${setOpt("groups")} /> Multicast/Broadcast</label>
+          <label><input type="checkbox" checked=${o.dns} onChange=${setOpt("dns")} /> DNS</label>
+          <label title="Gegenstellen derselben Domain zu einem Knoten zusammenfassen (Doppelklick klappt auf)">
+            <input type="checkbox" checked=${o.bundle} onChange=${setOpt("bundle")} /> Domains bündeln</label>
         </div>
-        <div class="spacer"></div>
-        ${on && snap && html`<div class="live-stats">
-          <span><b>${devices}</b> Geräte</span><span><b>${snap.edges.length}</b> Verbindungen</span>
-          ${alertCount > 0 && html`<span class="live-stat-alert"><b>⚠ ${alertCount}</b> mit Alert</span>`}
-          <span><b>${fmtNum(snap.eps)}</b> Events/s</span>
-          <span class="cat">${paused ? "angehalten" : fmtDateTime(snap.now)}</span></div>`}
+        ${on && paused && hlen > 1 && html`<div class="live-rewind">
+          <span class="cat">Zurückspulen</span>
+          <input type="range" min="0" max=${hlen - 1} value=${histIdx == null ? hlen - 1 : histIdx}
+            onInput=${(e) => setHistIdx(Number(e.target.value))} />
+          <span class="mono">${histIdx == null || histIdx >= hlen - 1 ? tr("jetzt") : fmtRel(Math.round(shown.now - hist.current[hlen - 1].now))}</span>
+          ${histIdx != null && histIdx < hlen - 1 && html`<button class="btn" onClick=${() => setHistIdx(hlen - 1)}>jetzt</button>`}
+        </div>`}
       </div>
 
       ${!on && html`<div class="card live-off">
         <h2>Live-Ansicht</h2>
-        <p>Zeigt die Geräte im Netz und ihre aktuellen Verbindungen als Graph. Die Daten werden jede Sekunde aktualisiert.</p>
+        <p>Zeigt die Geräte im Netz und ihre aktuellen Verbindungen als Graph, in Spalten oder als Tabelle. Die Daten werden jede Sekunde aktualisiert.</p>
         <p class="cat">Solange die Ansicht läuft, liest der Pi die eve.json jede Sekunde statt im normalen Takt, und der Browser zeichnet den Graphen fortlaufend.
         Sie schaltet sich automatisch ab, wenn du den Tab wechselst oder die Seite schließt.</p>
         <button class="btn primary" onClick=${() => setOn(true)}>Live-Ansicht starten</button>
       </div>`}
 
-      ${on && html`<div class=${"live-layout" + (sel ? " with-side" : "")}>
-        <div class="card live-graph">
-          ${error && html`<div class="err">${error}</div>`}
-          <canvas ref=${canvas} class="live-canvas"></canvas>
-          ${snap && !snap.edges.length && html`<div class="live-empty">
-            ${o.alerts ? "Gerade keine Verbindungen mit Alerts." : "Noch keine Verbindungen gesehen. Neue Ereignisse aus eve.json erscheinen hier nach ein bis zwei Sekunden."}</div>`}
-          <div class="live-zoom">
-            <button class="icon-btn" title="vergrößern" onClick=${() => g && g.zoom(1.25)}>+</button>
-            <button class="icon-btn" title="verkleinern" onClick=${() => g && g.zoom(0.8)}>−</button>
-            <button class="icon-btn" title="Ansicht zurücksetzen" onClick=${() => g && g.resetView()}>⤢</button>
+      ${on && html`<div class="live-layout">
+        <div>
+          <div class="card live-graph" style=${{ display: mode === "table" ? "none" : "" }}>
+            ${error && html`<div class="err">${error}</div>`}
+            <canvas ref=${canvas} class="live-canvas"></canvas>
+            ${view && !view.edges.length && html`<div class="live-empty">
+              ${o.alerts ? "Gerade keine Verbindungen mit Alerts." : "Noch keine Verbindungen gesehen. Neue Ereignisse aus eve.json erscheinen hier nach ein bis zwei Sekunden."}</div>`}
+            <div class="live-zoom">
+              <button class="icon-btn" title="vergrößern" onClick=${() => g && g.zoom(1.25)}>+</button>
+              <button class="icon-btn" title="verkleinern" onClick=${() => g && g.zoom(0.8)}>−</button>
+              <button class="icon-btn" title="Ansicht zurücksetzen" onClick=${() => g && g.resetView()}>⤢</button>
+            </div>
+            <div class="live-legend">
+              <span><i class="lg device"></i>Gerät</span>
+              <span><i class="lg malicious"></i>Blockliste</span>
+              <span><i class="lg suspicious"></i>auffällig</span>
+              <span><i class="lg known"></i>bekannter Dienst</span>
+              <span><i class="lg popular"></i>verbreitet</span>
+              <span><i class="lg unknown"></i>unbekannt</span>
+              <span><i class="lg group"></i>Multicast</span>
+              <span><i class="lg bundle"></i>gebündelt</span>
+              <span><i class="lg new"></i>neu</span>
+              <span><i class="lg ring"></i>Alert</span>
+              <span><i class="lg dash"></i>eingehend</span>
+            </div>
           </div>
-          <div class="live-legend">
-            <span><i class="lg device"></i>Gerät</span>
-            <span><i class="lg malicious"></i>Blockliste</span>
-            <span><i class="lg suspicious"></i>auffällig</span>
-            <span><i class="lg known"></i>bekannter Dienst</span>
-            <span><i class="lg popular"></i>verbreitet</span>
-            <span><i class="lg unknown"></i>unbekannt</span>
-            <span><i class="lg group"></i>Multicast</span>
-            <span><i class="lg ring"></i>Alert</span>
-            <span><i class="lg dash"></i>eingehend</span>
-          </div>
+          ${mode === "table" && html`${error && html`<div class="err">${error}</div>`}
+            <${LiveTable} snap=${shown} query=${q} hideDns=${!o.dns} sel=${sel} onPick=${(ip) => setSel(ip)} />`}
         </div>
-        ${sel && html`<${LiveDetail} id=${sel} snap=${snap} goAlerts=${goAlerts}
-          onClose=${() => { setSel(null); if (g) g.selected = null; }} />`}
+        ${sel ? html`<${LiveDetail} id=${sel} view=${view} snap=${shown} goAlerts=${goAlerts} expanded=${expanded} setExpanded=${setExpanded}
+            onClose=${() => setSel(null)} />`
+          : html`<${LiveTicker} events=${ticker} filter=${tickFilter} setFilter=${setTickFilter} nodes=${nodesById} onPick=${pickEvent} />`}
       </div>`}
     </div>`;
   }
