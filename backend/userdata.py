@@ -44,7 +44,7 @@ FORMAT = "suricata-dashboard-userdata"
 FORMAT_VERSION = 1
 SECTIONS = ("settings", "device_names", "flags", "flag_rules", "fp_notes", "anomaly_mutes", "feeds", "rules", "users")
 SECTION_LABELS = {
-    "settings": "Einstellungen (Pfade, Alert-Quelle, HTTPS)",
+    "settings": "Einstellungen (Pfade, Alert-Quelle, HTTPS, Benachrichtigungen)",
     "device_names": "Gerätenamen",
     "flags": "Harmlos markierte Signaturen",
     "flag_rules": "Harmlos mit Kontext (Signatur nur bei bestimmter Gegenstelle)",
@@ -55,8 +55,9 @@ SECTION_LABELS = {
     "users": "Benutzer (mit Passwort-Hash)",
 }
 # Einstellungen, die im Browser geaendert werden und in data/settings.json liegen
+NOTIFY_KEYS = ("notify_url", "alert_notify", "anomaly_notify_min_severity", "report_weekly")
 SETTING_KEYS = ("eve_json", "fast_log", "alert_source", "https", "https_port", "http_redirect",
-                "rules_dir", "local_rules", "suricata_yaml", "rules_reload")
+                "rules_dir", "local_rules", "suricata_yaml", "rules_reload") + NOTIFY_KEYS + ("abusech_auth_key",)
 HTTPS_KEYS = ("https", "https_port", "http_redirect")
 CONTENT_SECTIONS = ("device_names", "flags", "flag_rules", "fp_notes", "anomaly_mutes", "feeds")
 RULE_PATH_KEYS = ("rules_dir", "local_rules", "suricata_yaml")
@@ -180,6 +181,26 @@ def _clean_settings(s):
         if s["rules_reload"] not in ("suricatasc", "usr2", "none"):
             raise ValueError("rules_reload muss suricatasc, usr2 oder none sein")
         out["rules_reload"] = s["rules_reload"]
+    if "notify_url" in s:
+        v = str(s["notify_url"] or "").strip()
+        if v and not re.match(r"^https?://[^\s/]+", v):
+            raise ValueError("notify_url muss mit http:// oder https:// beginnen")
+        out["notify_url"] = v[:500]
+    if "alert_notify" in s:
+        if s["alert_notify"] not in ("off", "malicious", "suspicious"):
+            raise ValueError("alert_notify muss off, malicious oder suspicious sein")
+        out["alert_notify"] = s["alert_notify"]
+    if "anomaly_notify_min_severity" in s:
+        if s["anomaly_notify_min_severity"] not in ("high", "medium", "low"):
+            raise ValueError("anomaly_notify_min_severity muss high, medium oder low sein")
+        out["anomaly_notify_min_severity"] = s["anomaly_notify_min_severity"]
+    if "report_weekly" in s:
+        out["report_weekly"] = bool(s["report_weekly"])
+    if "abusech_auth_key" in s:
+        v = str(s["abusech_auth_key"] or "").strip()
+        if v and not re.match(r"^[A-Za-z0-9_-]{8,128}$", v):
+            raise ValueError("Auth-Key ungültig (nur Buchstaben, Ziffern, - und _)")
+        out["abusech_auth_key"] = v
     return out
 
 

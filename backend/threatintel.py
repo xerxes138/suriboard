@@ -21,6 +21,14 @@ TLS-Fingerabdruecke (JA3/JA3S/JA4/JA4S) werden gegen eigene Feed-Arten geprueft:
   ja3     - CSV, erste Spalte MD5-Hash, letzte Spalte Bezeichnung (z. B. abuse.ch SSLBL)
   ja4     - wie ja3, aber JA4/JA4S-Fingerabdruecke
   ja4map  - FoxIO ja4plus-mapping.csv (Anwendung/Bibliothek/Geraet je Fingerabdruck)
+
+Weitere Feed-Arten:
+  cert    - SHA1-Fingerabdruecke von TLS-Zertifikaten (abuse.ch SSLBL)
+  hash    - SHA256/MD5 von Schadsoftware-Dateien (abuse.ch MalwareBazaar, braucht Auth-Key)
+  nrd     - sehr grosse Domain-Listen (neu registrierte Domains), als 64-Bit-Hashes gespeichert
+  oui     - MAC-Adressbereiche -> Hersteller (Wireshark manuf)
+Domain- und IP-Listen mit category "doh" markieren DNS-over-HTTPS-Resolver. Sie aendern die
+Bewertung nicht, sondern dienen der Erkennung von Geraeten, die den lokalen DNS umgehen.
 """
 
 import array
@@ -37,6 +45,7 @@ import struct
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -46,8 +55,9 @@ USER_AGENT = "suricata-dashboard (threat-feed-updater)"
 MAX_DOWNLOAD = 80 * 1024 * 1024
 RETRY_AFTER_ERROR = 1800  # Sekunden bis zum naechsten Versuch nach einem Fehler
 
-# kind:     ip | domain | rank | asn | ja3 | ja4 | ja4map
-# category: malicious | suspicious (fuer ip/domain/ja3/ja4)
+# kind:     ip | domain | rank | asn | ja3 | ja4 | ja4map | cert | hash | nrd | oui
+# category: malicious | suspicious (fuer ip/domain/ja3/ja4/cert/hash/nrd), doh (ip/domain)
+# auth:     "abusech" -> URL enthaelt {abusech_key}, Feed laeuft nur mit abusech_auth_key
 FEEDS = [
     {"id": "spamhaus_drop", "name": "Spamhaus DROP", "kind": "ip", "category": "malicious",
      "urls": ["https://www.spamhaus.org/drop/drop_v4.json",
@@ -93,6 +103,45 @@ FEEDS = [
      "interval_h": 168, "enabled": True, "homepage": "https://github.com/FoxIO-LLC/ja4",
      "info": "Offizielle JA4-Zuordnung der JA4-Erfinder: Browser und Bibliotheken (Chromium, Firefox, Python, Go …), "
              "aber auch Malware (Cobalt Strike, IcedID, Sliver). Klein, ohne Lizenzauflagen."},
+    {"id": "sslbl_certs", "name": "abuse.ch SSLBL Zertifikate", "kind": "cert", "category": "malicious",
+     "urls": ["https://sslbl.abuse.ch/blacklist/sslblacklist.csv"],
+     "interval_h": 24, "enabled": True, "homepage": "https://sslbl.abuse.ch/blacklist/",
+     "info": "SHA1-Fingerabdrücke von TLS-Zertifikaten, die Botnetz-C&C-Server und Malware benutzen. "
+             "Ein Treffer ist ein starkes Signal."},
+    {"id": "urlhaus", "name": "abuse.ch URLhaus", "kind": "domain", "category": "malicious", "auth": "abusech",
+     "urls": ["https://urlhaus-api.abuse.ch/v2/files/exports/{abusech_key}/recent.csv"],
+     "interval_h": 6, "enabled": True, "homepage": "https://urlhaus.abuse.ch/",
+     "info": "Hosts, die in den letzten 30 Tagen Schadsoftware verteilt haben. Braucht einen kostenlosen "
+             "abuse.ch-Auth-Key."},
+    {"id": "malwarebazaar", "name": "abuse.ch MalwareBazaar", "kind": "hash", "category": "malicious", "auth": "abusech",
+     "urls": ["https://mb-api.abuse.ch/v2/files/exports/{abusech_key}/recent.csv"],
+     "interval_h": 6, "enabled": True, "homepage": "https://bazaar.abuse.ch/",
+     "info": "SHA256/MD5 von Schadsoftware der letzten 48 Std. Wird mit den Hashes übertragener Dateien "
+             "(fileinfo) verglichen. Braucht einen kostenlosen abuse.ch-Auth-Key."},
+    {"id": "hagezi_dga7", "name": "HaGeZi neue DGA-Domains (7 Tage)", "kind": "nrd", "category": "suspicious",
+     "urls": ["https://cdn.jsdelivr.net/gh/hagezi/nrd@latest/domains/dga7.txt"],
+     "interval_h": 24, "enabled": True, "homepage": "https://github.com/hagezi/dns-blocklists#nrd",
+     "info": "In den letzten 7 Tagen registrierte Domains mit zufällig wirkendem Namen, typisch für "
+             "Domain-Generierungs-Algorithmen (DGA) von Malware. ca. 600.000 Einträge, ca. 6 MB RAM."},
+    {"id": "hagezi_nrd7", "name": "HaGeZi neu registrierte Domains (7 Tage)", "kind": "nrd", "category": "suspicious",
+     "urls": ["https://cdn.jsdelivr.net/gh/hagezi/nrd@latest/domains/nrd7.txt"],
+     "interval_h": 24, "enabled": False, "homepage": "https://github.com/hagezi/dns-blocklists#nrd",
+     "info": "Alle in den letzten 7 Tagen registrierten Domains. Phishing und Malware nutzen oft ganz neue "
+             "Domains, aber auch harmlose Seiten sind mal neu. ca. 3 Mio. Einträge: 50 MB Download, ca. 25 MB RAM, "
+             "Einlesen dauert auf dem Pi etwa eine Minute."},
+    {"id": "hagezi_doh", "name": "HaGeZi DoH-Resolver", "kind": "domain", "category": "doh",
+     "urls": ["https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/doh-onlydomains.txt"],
+     "interval_h": 168, "enabled": True, "homepage": "https://github.com/hagezi/dns-blocklists#bypass",
+     "info": "Domains von DNS-over-HTTPS-Servern. Damit wird erkannt, welche Geräte am lokalen DNS "
+             "(z. B. Pi-hole) vorbei auflösen. Ändert die Reputation nicht."},
+    {"id": "hagezi_doh_ips", "name": "HaGeZi DoH-Resolver (IPs)", "kind": "ip", "category": "doh",
+     "urls": ["https://raw.githubusercontent.com/hagezi/dns-blocklists/main/ips/doh.txt"],
+     "interval_h": 168, "enabled": True, "homepage": "https://github.com/hagezi/dns-blocklists#bypass_ips",
+     "info": "IP-Adressen von DNS-over-HTTPS-Servern, für Verbindungen ohne lesbaren Hostnamen."},
+    {"id": "oui", "name": "MAC-Hersteller (Wireshark)", "kind": "oui",
+     "urls": ["https://www.wireshark.org/download/automated/data/manuf"],
+     "interval_h": 720, "enabled": True, "homepage": "https://www.wireshark.org/tools/oui-lookup.html",
+     "info": "Ordnet MAC-Adressen ihrem Hersteller zu (z. B. Espressif, AVM, Raspberry Pi). ca. 3 MB Download."},
     {"id": "tranco", "name": "Tranco Top-Domains", "kind": "rank",
      "urls": ["https://tranco-list.eu/top-1m.csv.zip"],
      "interval_h": 168, "enabled": True, "homepage": "https://tranco-list.eu/",
@@ -267,12 +316,22 @@ def parse_ip_feed(data):
     return nets
 
 
+RE_URL_HOST = re.compile(r"[a-z][a-z0-9+.-]*://(?:[^@/\s\"']*@)?([^/:?#\s\"',]+)", re.I)
+
+
 def parse_domain_feed(data):
-    """Eine Domain pro Zeile, auch Hosts-Format ('0.0.0.0 domain') und Adblock ('||domain^')."""
+    """Eine Domain pro Zeile, auch Hosts-Format ('0.0.0.0 domain'), Adblock ('||domain^') und
+    Zeilen mit URLs (z. B. URLhaus-CSV: der Host jeder URL zaehlt, IP-Adressen werden ignoriert)."""
     out = set()
     for raw in data.splitlines():
         line = raw.strip()
         if not line or line[0] in "#!;":
+            continue
+        if "://" in line:
+            for host in RE_URL_HOST.findall(line):
+                d = norm_domain(host)
+                if d and "." in d:
+                    out.add(d)
             continue
         parts = line.split()
         token = parts[-1] if len(parts) > 1 and looks_like_ip(parts[0]) else parts[0]
@@ -384,6 +443,157 @@ def parse_ja4map(data):
     return out
 
 
+RE_SHA1 = re.compile(r"^[0-9a-f]{40}$")
+RE_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+RE_HEX_FIELD = re.compile(r"(?<![0-9a-f])([0-9a-f]{64}|[0-9a-f]{40}|[0-9a-f]{32})(?![0-9a-f])")
+
+
+def norm_sha1(value):
+    """'AA:BB:…' oder 'aabb…' -> 40 Hex-Zeichen klein, sonst None."""
+    v = (value or "").strip().lower().replace(":", "")
+    return v if RE_SHA1.match(v) else None
+
+
+def parse_cert_list(data, category):
+    """abuse.ch SSLBL: 'Listingdate,SHA1,Listingreason'. Ergebnis {sha1: (bezeichnung, kategorie)}"""
+    out = {}
+    for raw in data.splitlines():
+        line = raw.strip()
+        if not line or line[0] == "#":
+            continue
+        cols = [c.strip().strip('"') for c in line.split(",")]
+        for i, c in enumerate(cols):
+            h = norm_sha1(c)
+            if h:
+                label = cols[-1][:80] if len(cols) > i + 1 and cols[-1] else None
+                out[h] = (label, category)
+                break
+    return out
+
+
+def parse_hash_list(data, category):
+    """Datei-Hashes, z. B. MalwareBazaar-CSV (sha256, md5, sha1 und Spalte 'signature') oder eine
+    einfache Liste. Ergebnis {hash: (bezeichnung, kategorie)} fuer SHA256 und MD5."""
+    import csv
+    out = {}
+    sig_col = None
+    for raw in data.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line[0] == "#":
+            low = line.lower()
+            if "sha256" in low and "signature" in low:   # Kopfzeile als Kommentar
+                head = next(csv.reader([line.lstrip("#").strip()]))
+                head = [h.strip().lower() for h in head]
+                sig_col = head.index("signature") if "signature" in head else None
+            continue
+        cols = next(csv.reader([line])) if '"' in line or "," in line else [line]
+        cols = [c.strip() for c in cols]
+        label = None
+        if sig_col is not None and sig_col < len(cols) and cols[sig_col] not in ("", "n/a", "None"):
+            label = cols[sig_col][:80]
+        for c in cols:
+            c = c.lower()
+            if RE_SHA256.match(c) or RE_MD5.match(c):
+                out[c] = (label, category)
+    return out
+
+
+def _h64(b):
+    return hash(b) & 0xFFFFFFFFFFFFFFFF
+
+
+class HashSet:
+    """Sehr grosse Domain-Menge als sortierte 64-Bit-Hashes in 256 Buckets (ca. 8 Byte je Domain
+    statt ca. 100 Byte in einem set). Die Hashes gelten nur innerhalb dieses Prozesses (hash() ist
+    pro Start zufaellig) - die Struktur wird bei jedem Start aus der Rohdatei neu gebaut."""
+
+    def __init__(self, buckets=None):
+        self.buckets = buckets or [array.array("Q") for _ in range(256)]
+
+    @classmethod
+    def parse(cls, raw):
+        tmp = [array.array("Q") for _ in range(256)]
+        for line in io.BytesIO(raw):
+            line = line.strip()
+            if not line or line[:1] in b"#!;":
+                continue
+            if line.startswith(b"||"):
+                line = line[2:].rstrip(b"^")
+            line = line.split()[-1].lower().lstrip(b"*.").rstrip(b".")
+            if b"." not in line:
+                continue
+            h = _h64(line)
+            tmp[h >> 56].append(h)
+        for i, a in enumerate(tmp):
+            tmp[i] = array.array("Q", sorted(set(a)))
+        return cls(tmp)
+
+    def __len__(self):
+        return sum(len(b) for b in self.buckets)
+
+    def __contains__(self, domain):
+        h = _h64(domain.encode("utf-8", "replace") if isinstance(domain, str) else domain)
+        b = self.buckets[h >> 56]
+        i = bisect.bisect_left(b, h)
+        return i < len(b) and b[i] == h
+
+
+class OuiTable:
+    """MAC-Praefix -> Hersteller aus der Wireshark-Datei 'manuf'.
+    Zeilen: '00:00:0C<TAB>Cisco<TAB>Cisco Systems, Inc' oder '00:1B:C5:00:00:00/36<TAB>...'"""
+
+    def __init__(self):
+        self.tables = {}   # praefixlaenge in bit -> {praefix als int: name}
+
+    @classmethod
+    def parse(cls, raw):
+        t = cls()
+        for line in raw.decode("utf-8", errors="replace").splitlines():
+            if not line or line[0] == "#":
+                continue
+            parts = line.split("\t")
+            if len(parts) < 2:
+                continue
+            pref, _, bits = parts[0].strip().partition("/")
+            hexs = pref.replace(":", "").replace("-", "").replace(".", "")
+            try:
+                val = int(hexs, 16)
+            except ValueError:
+                continue
+            nbits = int(bits) if bits.isdigit() else len(hexs) * 4
+            if not 8 <= nbits <= 48:
+                continue
+            val = (val << (48 - len(hexs) * 4)) >> (48 - nbits) if len(hexs) * 4 <= 48 else 0
+            name = (parts[2] if len(parts) > 2 and parts[2].strip() else parts[1]).strip()[:80]
+            if name:
+                t.tables.setdefault(nbits, {})[val] = name
+        return t
+
+    def __len__(self):
+        return sum(len(d) for d in self.tables.values())
+
+    def lookup(self, mac):
+        try:
+            n = int((mac or "").replace(":", "").replace("-", ""), 16)
+        except ValueError:
+            return None
+        for bits in sorted(self.tables, reverse=True):
+            name = self.tables[bits].get(n >> (48 - bits))
+            if name:
+                return name
+        return None
+
+
+def is_random_mac(mac):
+    """Lokal verwaltete MAC (zweites Bit des ersten Oktetts): zufaellige/private WLAN-Adresse."""
+    try:
+        return bool(int((mac or "")[:2], 16) & 2)
+    except ValueError:
+        return False
+
+
 class AsnTable:
     """Sortierte Bereiche IP -> ASN. IPv4 als 32-Bit, IPv6 ueber die oberen 64 Bit."""
 
@@ -487,6 +697,10 @@ class ThreatIntel(threading.Thread):
         self.ip_index = {}    # (ver, plen) -> {net: (feed_id, ...)}
         self.domains = {}     # feed_id -> set(domain)
         self.fps = {}         # feed_id -> {(typ, hash): [(bezeichnung, kategorie)]}
+        self.certs = {}       # feed_id -> {sha1: (bezeichnung, kategorie)}
+        self.hashes = {}      # feed_id -> {sha256|md5: (bezeichnung, kategorie)}
+        self.nrd = {}         # feed_id -> HashSet
+        self.oui = None
         self.ranks = {}       # domain -> Rang
         self.asn = None
         self.meta = {}        # feed_id -> Status
@@ -581,7 +795,17 @@ class ThreatIntel(threading.Thread):
             self.wake.wait(60)
             self.wake.clear()
 
+    def auth_key(self, f):
+        """Auth-Key fuer den Feed, '' wenn keiner noetig ist, None wenn er fehlt."""
+        if f.get("auth") != "abusech":
+            return ""
+        return (self.cfg.get("abusech_auth_key") or "").strip() or None
+
     def _due(self, fid, f, now):
+        if self.auth_key(f) is None:
+            if fid in self.force:
+                self.meta.setdefault(fid, {})["error"] = "Auth-Key fehlt"
+            return False
         if fid in self.force:
             return True
         if not f["enabled"] or not self.enabled_global:
@@ -608,6 +832,9 @@ class ThreatIntel(threading.Thread):
                 self._save_meta()
 
     def _download(self, fid, url, m, conditional):
+        key = self.auth_key(self.feeds[fid])
+        if key:
+            url = url.replace("{abusech_key}", urllib.parse.quote(key, safe=""))
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         if conditional and os.path.exists(self.path(fid)):
             if m.get("etag"):
@@ -626,6 +853,8 @@ class ThreatIntel(threading.Thread):
         except urllib.error.HTTPError as e:
             if e.code == 304:
                 return None
+            if e.code in (401, 403) and key:
+                raise ValueError("HTTP %d: Auth-Key ungültig oder ohne Berechtigung" % e.code)
             raise
 
     def _update(self, fid, f):
@@ -666,8 +895,10 @@ class ThreatIntel(threading.Thread):
 
     def _is_loaded(self, fid):
         k = self.feeds[fid]["kind"]
-        return (fid in self.nets or fid in self.domains or fid in self.fps or
-                (k == "rank" and bool(self.ranks)) or (k == "asn" and bool(self.asn)))
+        return (fid in self.nets or fid in self.domains or fid in self.fps or fid in self.certs or
+                fid in self.hashes or fid in self.nrd or
+                (k == "rank" and bool(self.ranks)) or (k == "asn" and bool(self.asn)) or
+                (k == "oui" and bool(self.oui)))
 
     def _parse(self, f, raw):
         k = f["kind"]
@@ -683,6 +914,14 @@ class ThreatIntel(threading.Thread):
             return parse_rank_zip(raw, self.top_n)
         if k == "asn":
             return AsnTable.parse(raw)
+        if k == "cert":
+            return parse_cert_list(raw.decode("utf-8", errors="replace"), f.get("category", "malicious"))
+        if k == "hash":
+            return parse_hash_list(raw.decode("utf-8", errors="replace"), f.get("category", "malicious"))
+        if k == "nrd":
+            return HashSet.parse(raw)
+        if k == "oui":
+            return OuiTable.parse(raw)
         raise ValueError("unbekannter Feed-Typ %s" % k)
 
     def _install(self, fid, parsed):
@@ -699,10 +938,17 @@ class ThreatIntel(threading.Thread):
             fps = dict(self.fps)
             fps[fid] = parsed
             self.fps = fps
+        elif k in ("cert", "hash", "nrd"):
+            attr = {"cert": "certs", "hash": "hashes", "nrd": "nrd"}[k]
+            d = dict(getattr(self, attr))
+            d[fid] = parsed
+            setattr(self, attr, d)
         elif k == "rank":
             self.ranks = parsed
         elif k == "asn":
             self.asn = parsed
+        elif k == "oui":
+            self.oui = parsed
         with self.lock:
             self.meta.setdefault(fid, {})["entries"] = len(parsed)
 
@@ -714,10 +960,15 @@ class ThreatIntel(threading.Thread):
             self.domains = {i: v for i, v in self.domains.items() if i != fid}
         elif k in ("ja3", "ja4", "ja4map"):
             self.fps = {i: v for i, v in self.fps.items() if i != fid}
+        elif k in ("cert", "hash", "nrd"):
+            attr = {"cert": "certs", "hash": "hashes", "nrd": "nrd"}[k]
+            setattr(self, attr, {i: v for i, v in getattr(self, attr).items() if i != fid})
         elif k == "rank":
             self.ranks = {}
         elif k == "asn":
             self.asn = None
+        elif k == "oui":
+            self.oui = None
 
     def _rebuild_ip_index(self):
         idx = {}
@@ -765,10 +1016,18 @@ class ThreatIntel(threading.Thread):
         if not d:
             return None
         sufs = domain_suffixes(d)
-        lists = []
+        lists, doh = [], None
         for fid, s in self.domains.items():
             for x in sufs:
                 if x in s:
+                    if self.feeds[fid].get("category") == "doh":
+                        doh = doh or x
+                    else:
+                        lists.append(self._feed_ref(fid, via=x))
+                    break
+        for fid, hs in self.nrd.items():
+            for x in sufs[:-1]:
+                if x in hs:
                     lists.append(self._feed_ref(fid, via=x))
                     break
         service = None
@@ -781,7 +1040,7 @@ class ThreatIntel(threading.Thread):
             if x in self.ranks:
                 rank = self.ranks[x]
                 break
-        return {"name": d, "lists": lists, "service": service, "rank": rank}
+        return {"name": d, "lists": lists, "service": service, "rank": rank, "doh": doh}
 
     def assess_ip(self, ip, names=None):
         """names: Liste von dicts {name, source, last_seen} (aus ip_names)."""
@@ -790,7 +1049,9 @@ class ThreatIntel(threading.Thread):
         if not out["global"]:
             out["verdict"] = "local"
             return out
-        out["lists"] = self.ip_lists(ip)
+        lists = self.ip_lists(ip)
+        out["lists"] = [l for l in lists if l["category"] != "doh"]
+        doh = [l for l in lists if l["category"] == "doh"]
         out["asn"] = self.asn_info(ip)
         reasons = out["reasons"]
         for l in out["lists"]:
@@ -810,6 +1071,8 @@ class ThreatIntel(threading.Thread):
                 services.append(info["service"])
             if info["rank"] and (best_rank is None or info["rank"] < best_rank):
                 best_rank = info["rank"]
+            if info.get("doh"):
+                doh.insert(0, {"name": info["name"], "domain": True})
         cats = {r["level"] for r in reasons}
         if "malicious" in cats:
             verdict = "malicious"
@@ -825,6 +1088,10 @@ class ThreatIntel(threading.Thread):
             reasons.append({"level": "known", "text": "Hostname gehört zu " + s})
         if best_rank:
             reasons.append({"level": "popular", "text": "Domain in Tranco-Top-Liste (Rang %d)" % best_rank})
+        if doh:
+            reasons.append({"level": "info", "text": "DNS-over-HTTPS-Resolver (%s)" % doh[0]["name"] if doh[0].get("domain")
+                            else "DNS-over-HTTPS-Resolver laut %s" % doh[0]["name"]})
+        out["doh"] = bool(doh)
         if out["asn"]:
             a = out["asn"]
             reasons.append({"level": "info", "text": "Netz: AS%d %s%s" % (
@@ -889,6 +1156,52 @@ class ThreatIntel(threading.Thread):
     def fp_feeds_loaded(self):
         return bool(self.fps)
 
+    def _hits(self, store, key):
+        out = []
+        for fid, d in store.items():
+            hit = d.get(key)
+            if hit:
+                out.append({"feed": fid, "feed_name": self.feeds[fid]["name"], "label": hit[0], "category": hit[1]})
+        return out
+
+    def assess_cert(self, sha1):
+        """Treffer eines Zertifikats-Fingerabdrucks (SHA1) auf Zertifikats-Listen."""
+        h = norm_sha1(sha1)
+        return self._hits(self.certs, h) if h else []
+
+    def assess_hash(self, *hashes):
+        """Treffer von Datei-Hashes (SHA256/MD5) auf Hash-Listen."""
+        out = []
+        for h in hashes:
+            if h:
+                out += [m for m in self._hits(self.hashes, h.strip().lower()) if m not in out]
+        return out
+
+    def cert_feeds_loaded(self):
+        return bool(self.certs)
+
+    def hash_feeds_loaded(self):
+        return bool(self.hashes)
+
+    def vendor(self, mac):
+        return self.oui.lookup(mac) if self.oui and mac else None
+
+    def is_doh_ip(self, ip):
+        return any(l["category"] == "doh" for l in self.ip_lists(ip)) if ip else False
+
+    def doh_domain(self, name):
+        """Passende DoH-Domain (z. B. 'dns.google') oder None."""
+        d = norm_domain(name)
+        if not d:
+            return None
+        sufs = domain_suffixes(d)
+        for fid, s in self.domains.items():
+            if self.feeds[fid].get("category") == "doh":
+                for x in sufs:
+                    if x in s:
+                        return x
+        return None
+
     @staticmethod
     def combine(assessments):
         """Gesamturteil fuer einen Alert aus den Bewertungen beider IPs."""
@@ -909,7 +1222,9 @@ class ThreatIntel(threading.Thread):
             last = m.get("last_success")
             feeds.append({
                 "id": fid, "name": f["name"], "kind": f["kind"], "category": f.get("category"),
-                "info": f.get("info", ""), "homepage": f.get("homepage"), "urls": f["urls"],
+                "info": f.get("info", ""), "homepage": f.get("homepage"),
+                "urls": [u.replace("{abusech_key}", "<Auth-Key>") for u in f["urls"]],
+                "auth": f.get("auth"), "auth_missing": self.auth_key(f) is None,
                 "enabled": f["enabled"], "custom": f.get("custom", False),
                 "interval_h": f["interval_h"], "entries": m.get("entries"),
                 "bytes": m.get("bytes"), "last_success": last, "last_check": m.get("last_check"),
@@ -920,4 +1235,5 @@ class ThreatIntel(threading.Thread):
                 "queued": fid in self.force,
             })
         return {"enabled": self.enabled_global, "loaded": self.loaded, "busy": self.busy,
-                "feeds": feeds, "trusted_domains": len(self.services), "dir": self.dir}
+                "feeds": feeds, "trusted_domains": len(self.services), "dir": self.dir,
+                "abusech_key": bool((self.cfg.get("abusech_auth_key") or "").strip())}

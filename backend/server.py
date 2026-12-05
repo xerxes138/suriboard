@@ -41,11 +41,13 @@ from auth import Auth, AuthError
 import tls
 import userdata
 import anomaly
+import enrich
+import notify
 import rules as rulesmod
 import ctxflags
 import rdns
 
-VERSION = "1.13.0"
+VERSION = "1.14.0"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.dirname(BASE_DIR)
@@ -91,9 +93,17 @@ DEFAULT_CONFIG = {
     # Verhaltensprofile lokaler Geraete und Warnungen bei Abweichungen
     "anomaly_detection": True,
     "anomaly_learning_days": 7,
-    # Optional: Warnungen per HTTP-POST verschicken, z. B. "https://ntfy.sh/mein-geheimes-thema"
+    # Benachrichtigungen per HTTP-POST, z. B. "https://ntfy.sh/mein-geheimes-thema"
+    # (anomaly_notify_url aus aelteren Versionen gilt weiter, wenn notify_url leer ist)
+    "notify_url": "",
     "anomaly_notify_url": "",
     "anomaly_notify_min_severity": "medium",
+    # Neue Alerts melden: "off", "malicious" (Blockliste) oder "suspicious" (auch auffaellige Gegenstellen)
+    "alert_notify": "malicious",
+    # Wochenbericht montags ab 8 Uhr verschicken
+    "report_weekly": False,
+    # Kostenloser Auth-Key von https://auth.abuse.ch/ fuer URLhaus und MalwareBazaar
+    "abusech_auth_key": "",
     # Own blocking rules: where the official rules are (to look up the original rule of a SID),
     # the own rules file the dashboard writes to, suricata.yaml (to check rule-files) and
     # how Suricata is told to reload: "suricatasc", "usr2" or "none"
@@ -248,6 +258,58 @@ CREATE TABLE IF NOT EXISTS fp_notes (
     updated  INTEGER,
     PRIMARY KEY (type, fp)
 ) WITHOUT ROWID;
+
+-- TLS-Serverzertifikate (SHA1-Fingerabdruck aus tls.fingerprint)
+CREATE TABLE IF NOT EXISTS tls_certs (
+    fp         TEXT PRIMARY KEY,
+    subject    TEXT,
+    issuer     TEXT,
+    not_before INTEGER,
+    not_after  INTEGER,
+    sni        TEXT,
+    server     TEXT,
+    client     TEXT,
+    first_seen INTEGER,
+    last_seen  INTEGER,
+    count      INTEGER DEFAULT 0
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_tls_certs_seen ON tls_certs(last_seen);
+
+-- Uebertragene Dateien mit Hash (fileinfo, braucht force-hash in suricata.yaml)
+CREATE TABLE IF NOT EXISTS files (
+    hash       TEXT NOT NULL,
+    local_ip   TEXT NOT NULL,
+    md5        TEXT,
+    sha1       TEXT,
+    filename   TEXT,
+    magic      TEXT,
+    size       INTEGER,
+    peer       TEXT,
+    host       TEXT,
+    proto      TEXT,
+    first_seen INTEGER,
+    last_seen  INTEGER,
+    count      INTEGER DEFAULT 0,
+    PRIMARY KEY (hash, local_ip)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_files_seen ON files(last_seen);
+
+-- Zaehlerstaende aus stats-Events von Suricata (letzter Stand je Minute, Summen seit Start)
+CREATE TABLE IF NOT EXISTS sensor_stats (
+    minute       INTEGER PRIMARY KEY,
+    uptime       INTEGER,
+    pkts         INTEGER,
+    drops        INTEGER,
+    ifdrops      INTEGER,
+    decoder_pkts INTEGER,
+    bytes        INTEGER,
+    ips_blocked  INTEGER,
+    alerts       INTEGER,
+    gaps         INTEGER,
+    memcap       INTEGER,
+    flow_memuse  INTEGER,
+    tcp_memuse   INTEGER
+);
 
 CREATE TABLE IF NOT EXISTS talkers (
     hour  INTEGER NOT NULL,
@@ -559,6 +621,9 @@ class Batch:
         self.macs = {}    # mac -> [dhcp_name, first, last]
         self.fp_clients = {}  # (typ, fp, ip) -> [first, last, count]
         self.fp_servers = {}  # (typ, fp, server) -> [first, last, count]
+        self.certs = {}       # sha1 -> [subject, issuer, not_before, not_after, sni, server, client, first, last, count]
+        self.files = {}       # (hash, local_ip) -> [md5, sha1, name, magic, size, peer, host, proto, first, last, count]
+        self.stats = {}       # minute -> Zaehlerstand
 
     @staticmethod
     def _seen(d, key, ts):
@@ -618,6 +683,50 @@ class Batch:
             n[2] = max(n[2], ts)
             n[3] += 1
 
+    def cert(self, ev, tls_obj, ts):
+        info = enrich.cert_info(tls_obj)
+        server = ev.get("dest_ip")
+        if not info or not server or not is_global(server):
+            return
+        fp, subject, issuer, nb, na = info
+        c = self.certs.get(fp)
+        sni = norm_domain(tls_obj.get("sni") or "")
+        if c is None:
+            self.certs[fp] = [subject, issuer, nb, na, sni, server, ev.get("src_ip"), ts, ts, 1]
+        else:
+            c[4] = sni or c[4]
+            c[5], c[6] = server, ev.get("src_ip")
+            c[7], c[8] = min(c[7], ts), max(c[8], ts)
+            c[9] += 1
+
+    def file(self, ev, ts):
+        fi = ev.get("fileinfo") or {}
+        sha256 = (fi.get("sha256") or "").lower() or None
+        md5 = (fi.get("md5") or "").lower() or None
+        h = sha256 or md5
+        if not h:
+            return
+        src, dst = ev.get("src_ip"), ev.get("dest_ip")
+        if addr_kind(dst) == "device":
+            local, peer = dst, src
+        elif addr_kind(src) == "device":
+            local, peer = src, dst
+        else:
+            return
+        host = None
+        for k in ("http", "smtp", "smb", "ftp", "nfs"):
+            if isinstance(ev.get(k), dict):
+                host = ev[k].get("hostname") or host
+        key = (h, local)
+        f = self.files.get(key)
+        if f is None:
+            self.files[key] = [md5, (fi.get("sha1") or "").lower() or None, (fi.get("filename") or "")[:200] or None,
+                               (fi.get("magic") or "")[:200] or None, fi.get("size"), peer, norm_domain(host or ""),
+                               ev.get("app_proto"), ts, ts, 1]
+        else:
+            f[8], f[9] = min(f[8], ts), max(f[9], ts)
+            f[10] += 1
+
     def talk(self, hour, kind, key, nbytes=0):
         if key is None or key == "":
             return
@@ -627,7 +736,8 @@ class Batch:
 
     def empty(self):
         return not (self.traffic or self.events or self.talkers or self.alerts or self.names
-                    or self.hosts or self.macs or self.fp_clients or self.fp_servers)
+                    or self.hosts or self.macs or self.fp_clients or self.fp_servers or self.certs
+                    or self.files or self.stats)
 
 
 class Ingestor(threading.Thread):
@@ -645,6 +755,7 @@ class Ingestor(threading.Thread):
         self.index_key = None      # (inode, minute) des letzten Index-Eintrags
         self.live_on = False
         self.post_flush = None     # Api.ctx.after_flush (Harmlos-Regeln mit Kontext), von main gesetzt
+        self.intel = None          # ThreatIntel, von main vor start() gesetzt
         self.live = LiveTracker(self.alerts_from_eve)
         # intel wird in main() gesetzt (ThreatIntel entsteht nach dem Ingestor)
         self.profiler = anomaly.Profiler(None) if cfg.get("anomaly_detection", True) else None
@@ -688,6 +799,11 @@ class Ingestor(threading.Thread):
                  self.cfg["fast_log"], self.cfg["alert_source"])
 
     def run(self):
+        # Erst einlesen, wenn die Feeds geladen sind (Laender, DoH-Resolver, Hersteller werden beim
+        # Einlesen zugeordnet). Grosse Listen brauchen auf dem Pi bis zu einer Minute.
+        t0 = time.time()
+        while self.intel is not None and not self.intel.loaded and time.time() - t0 < 180:
+            time.sleep(0.5)
         while True:
             try:
                 with self.cycle_lock:
@@ -822,6 +938,9 @@ class Ingestor(threading.Thread):
                 b.talk(hour, "dns_client", ev.get("src_ip"))
                 if self.profiler:
                     self.profiler.dns(ev, ts, name, ether_macs(ev)[0])
+            elif self.profiler and dns.get("type") in ("answer", "response") and dns.get("rcode"):
+                self.profiler.dns_answer(ev, ts, (self._dns_answer_name(dns) or "").lower().rstrip("."),
+                                         dns.get("rcode"), *ether_macs(ev))
             for ip, qname in dns_answer_pairs(dns):
                 b.name(ip, qname, "dns", ts)
                 if live:
@@ -829,6 +948,7 @@ class Ingestor(threading.Thread):
         elif et == "tls":
             sni = (ev.get("tls") or {}).get("sni")
             b.fingerprints(ev, ev.get("tls") or {}, ts)
+            b.cert(ev, ev.get("tls") or {}, ts)
             if self.profiler:
                 self.profiler.tls(ev, ts, sni, ether_macs(ev)[0])
             b.talk(hour, "tls_sni", sni)
@@ -845,9 +965,25 @@ class Ingestor(threading.Thread):
             b.fingerprints(ev, ev.get("quic") or {}, ts)
             if self.profiler:
                 self.profiler.tls(ev, ts, (ev.get("quic") or {}).get("sni"), ether_macs(ev)[0])
+        elif et == "fileinfo":
+            b.file(ev, ts)
+        elif et == "stats":
+            st = enrich.parse_stats(ev)
+            if st:
+                b.stats[minute] = st
         elif et == "alert" and self.alerts_from_eve:
             b.alerts.append(eve_alert(ev, ts))
         return ts
+
+    @staticmethod
+    def _dns_answer_name(dns):
+        name = dns.get("rrname")
+        if not name:
+            for k in ("queries", "answers"):
+                lst = dns.get(k)
+                if isinstance(lst, list) and lst and isinstance(lst[0], dict) and lst[0].get("rrname"):
+                    return lst[0]["rrname"]
+        return name
 
     def flush(self, b):
         c = self.conn
@@ -916,6 +1052,25 @@ class Ingestor(threading.Thread):
                         "last_seen=MAX(last_seen, excluded.last_seen), count=count+excluded.count"
                         % (table, col, col),
                         [(k[0], k[1], k[2], v[0], v[1], v[2]) for k, v in d.items()])
+            if b.certs:
+                c.executemany(
+                    "INSERT INTO tls_certs(fp, subject, issuer, not_before, not_after, sni, server, client, "
+                    "first_seen, last_seen, count) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(fp) DO UPDATE SET "
+                    "sni=COALESCE(excluded.sni, tls_certs.sni), server=excluded.server, client=excluded.client, "
+                    "first_seen=MIN(first_seen, excluded.first_seen), last_seen=MAX(last_seen, excluded.last_seen), "
+                    "count=count+excluded.count", [(k,) + tuple(v) for k, v in b.certs.items()])
+            if b.files:
+                c.executemany(
+                    "INSERT INTO files(hash, local_ip, md5, sha1, filename, magic, size, peer, host, proto, "
+                    "first_seen, last_seen, count) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(hash, local_ip) DO UPDATE SET first_seen=MIN(first_seen, excluded.first_seen), "
+                    "last_seen=MAX(last_seen, excluded.last_seen), count=count+excluded.count",
+                    [k + tuple(v) for k, v in b.files.items()])
+            if b.stats:
+                cols = enrich.STATS_COLUMNS
+                c.executemany(
+                    "INSERT OR REPLACE INTO sensor_stats(minute, %s) VALUES(?%s)" % (", ".join(cols), ",?" * len(cols)),
+                    [(m,) + tuple(v[k] for k in cols) for m, v in b.stats.items()])
             self.eve.save_state()
             self.fast.save_state()
 
@@ -955,6 +1110,9 @@ class Ingestor(threading.Thread):
             c.execute("DELETE FROM macs WHERE last_seen < ?", (cutoff,))
             c.execute("DELETE FROM fp_clients WHERE last_seen < ?", (cutoff,))
             c.execute("DELETE FROM fp_servers WHERE last_seen < ?", (cutoff,))
+            c.execute("DELETE FROM tls_certs WHERE last_seen < ?", (cutoff,))
+            c.execute("DELETE FROM files WHERE last_seen < ?", (cutoff,))
+            c.execute("DELETE FROM sensor_stats WHERE minute < ?", (cutoff,))
             anomaly.cleanup(c, self.cfg["retention_days"])
         self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         log.info("Aufraeumen: Daten aelter als %d Tage geloescht", self.cfg["retention_days"])
@@ -1032,6 +1190,7 @@ def compact_rep(a):
         name=a["names"][0]["name"] if a["names"] else None,
         asn=("AS%d %s" % (asn["asn"], asn["short"] or asn["name"])) if asn else None,
         reasons=[r["text"] for r in a["reasons"]],
+        doh=a.get("doh", False),
     )
     return out
 
@@ -1051,6 +1210,7 @@ class Api:
         self.auth = None    # von main gesetzt
         self.backup = None  # userdata.AutoBackup, von main gesetzt
         self.detector = None  # anomaly.Detector, von main gesetzt
+        self.notifier = None  # notify.Notifier, von main gesetzt
         self.rule_index = rulesmod.RuleIndex()
         self.rules_file = rulesmod.RulesFile(os.path.dirname(cfg["db_path"]))
         self.reloader = rulesmod.Reloader()
@@ -1178,6 +1338,7 @@ class Api:
                 (since - since % 3600,)).fetchone()
             fp_hits = self._fp_hits(c, since)
             anomalies_open = c.execute("SELECT COUNT(*) n FROM anomalies WHERE status='open'").fetchone()["n"]
+            sensor_drop = enrich.drop_pct([d for d in self._sensor_deltas(c, now - 3600) if d["minute"] >= now - 3600])
             rep = defaultdict(int)
             for _, _, n, v in self._pair_verdicts(
                     c, "a.ts >= ? AND f.sid IS NULL AND a.ctx_flag IS NULL", (since,),
@@ -1196,6 +1357,7 @@ class Api:
             "rep": dict(rep),
             "fp_hits": fp_hits,
             "anomalies_open": anomalies_open,
+            "sensor_drop_1h": sensor_drop,
         }
 
     def traffic(self, q):
@@ -1664,12 +1826,19 @@ class Api:
             else:
                 name = mac_rdns.get(mac) if usable else h["rdns"]
                 src = "rdns" if name else None
-            m[ip] = {"name": name, "source": src, "mac": mac, "shared": bool(mac and mac in shared)}
+            m[ip] = {"name": name, "source": src, "mac": mac, "shared": bool(mac and mac in shared),
+                     "vendor": self._vendor(mac)}
         for (kind, key), name in names.items():
             if kind == "ip" and key not in m:
-                m[key] = {"name": name, "source": "ip", "mac": None, "shared": False}
+                m[key] = {"name": name, "source": "ip", "mac": None, "shared": False, "vendor": None}
         self._dev_cache = (time.time(), m)
         return m
+
+    def _vendor(self, mac):
+        """Hersteller zur MAC (nicht bei zufaelligen/privaten MAC-Adressen)."""
+        if not mac or threatintel.is_random_mac(mac):
+            return None
+        return self.intel.vendor(mac)
 
     def device_names(self, q):
         return {ip: [d["name"], d["source"]] for ip, d in self.device_map().items() if d["name"]}
@@ -1714,8 +1883,11 @@ class Api:
             ip = ipaddress.ip_address(d["ips"][0]["ip"])
             return (0 if ip.version == 4 else 1, int(ip), "")
         out.sort(key=order)
+        for d in out:
+            d["vendor"] = None if d.get("shared") else self._vendor(d.get("mac"))
+            d["random_mac"] = bool(d.get("mac")) and threatintel.is_random_mac(d["mac"])
         return {"devices": out, "has_macs": any(h["mac"] for h in hosts) or bool(macs),
-                "shared_limit": self.SHARED_MAC_IPS}
+                "shared_limit": self.SHARED_MAC_IPS, "oui_loaded": bool(self.intel.oui)}
 
     def set_device(self, body):
         kind = body.get("kind")
@@ -1762,7 +1934,7 @@ class Api:
             if n["kind"] == "device":
                 d = dm.get(n["id"]) or {}
                 n.update(name=d.get("name"), name_source=d.get("source"), mac=d.get("mac"),
-                         shared=d.get("shared", False))
+                         shared=d.get("shared", False), vendor=d.get("vendor"))
         remotes = [n for n in snap["nodes"] if n["kind"] == "remote"]
         names = {n["id"]: list(n["names"]) for n in remotes}
         for e in snap["edges"]:
@@ -1813,10 +1985,10 @@ class Api:
                 ips = by_mac.get(d, [])[:4]
                 name = names.get(("mac", d)) or (macs.get(d) or {}).get("dhcp_name") or \
                     next((dm[i]["name"] for i in ips if (dm.get(i) or {}).get("name")), None)
-                out[d] = {"dev": d, "mac": d, "ips": ips, "name": name}
+                out[d] = {"dev": d, "mac": d, "ips": ips, "name": name, "vendor": self._vendor(d)}
             else:
                 e = dm.get(d) or {}
-                out[d] = {"dev": d, "mac": e.get("mac"), "ips": [d], "name": e.get("name")}
+                out[d] = {"dev": d, "mac": e.get("mac"), "ips": [d], "name": e.get("name"), "vendor": e.get("vendor")}
         return out
 
     @staticmethod
@@ -1861,7 +2033,7 @@ class Api:
         return {"items": rows, "devices": devices, "mutes": mutes, "learning_days": learning,
                 "enabled": bool(self.cfg.get("anomaly_detection", True)), "data_now": now,
                 "last_run": det.last_run if det else None, "error": det.last_error if det else None,
-                "notify": bool((self.cfg.get("anomaly_notify_url") or "").strip()),
+                "notify": bool(notify.url(self.cfg)),
                 "novelty_labels": anomaly.NOVELTY_LABELS, "metric_labels": anomaly.METRIC_LABELS}
 
     def anomaly_device(self, q):
@@ -1909,7 +2081,7 @@ class Api:
 
     def anomaly_mute(self, body):
         dev, kind, metric = str(body["dev"]), str(body["kind"]), str(body.get("metric") or "*")
-        if kind not in ("new", "volume", "time"):
+        if kind not in anomaly.ANOMALY_KINDS:
             raise ValueError("kind ungültig")
         with self.db() as c:
             if body.get("mute", True):
@@ -2030,8 +2202,25 @@ class Api:
     def intel_lookup(self, q):
         term = q.get("q", [""])[0].strip()
         if not term:
-            raise ValueError("bitte IP, Domain oder JA3/JA4-Hash angeben")
+            raise ValueError("bitte IP, Domain, MAC oder Hash angeben")
+        low = term.lower()
         with self.db() as c:
+            if norm_mac(low):
+                mac = norm_mac(low)
+                hosts = [dict(r) for r in c.execute("SELECT ip, last_seen FROM hosts WHERE mac=? ORDER BY last_seen DESC",
+                                                    (mac,))]
+                return {"type": "mac", "mac": mac, "vendor": self.intel.vendor(mac),
+                        "random": threatintel.is_random_mac(mac), "oui_loaded": bool(self.intel.oui), "hosts": hosts}
+            if threatintel.norm_sha1(low) and (":" in low or len(low) == 40):
+                fp = threatintel.norm_sha1(low)
+                row = c.execute("SELECT * FROM tls_certs WHERE fp=?", (fp,)).fetchone()
+                cert = self._cert_assess(dict(row), int(time.time())) if row else None
+                return {"type": "cert", "fp": fp, "hits": self.intel.assess_cert(fp), "cert": cert,
+                        "feeds_loaded": self.intel.cert_feeds_loaded()}
+            if threatintel.RE_SHA256.match(low):
+                rows = [dict(r) for r in c.execute("SELECT * FROM files WHERE hash=? ORDER BY last_seen DESC", (low,))]
+                return {"type": "file", "hash": low, "hits": self.intel.assess_hash(low), "files": rows,
+                        "feeds_loaded": self.intel.hash_feeds_loaded()}
             if fp_type_for(term)[1]:
                 return self._fp_lookup(c, term)
             if threatintel.looks_like_ip(term):
@@ -2538,6 +2727,231 @@ class Api:
         hit = sum(r["n"] for r in rows if ctxflags.matches(rule, r, reps))
         return {"matched": hit, "total": sum(r["n"] for r in rows), "value": rule["value"]}
 
+    # --- Sensor (stats-Events von Suricata) -------------------------------------
+
+    @staticmethod
+    def _sensor_deltas(c, since):
+        rows = [dict(r) for r in c.execute("SELECT * FROM sensor_stats WHERE minute >= ? ORDER BY minute",
+                                           (since - 120,))]
+        return enrich.stats_deltas(rows)
+
+    def sensor(self, q):
+        hours, since, now = self.window(q)
+        bucket = max(300, bucket_for(hours))
+        with self.db() as c:
+            deltas = self._sensor_deltas(c, since)
+            hour = [d for d in self._sensor_deltas(c, now - 3600) if d["minute"] >= now - 3600]
+            last = c.execute("SELECT * FROM sensor_stats ORDER BY minute DESC LIMIT 1").fetchone()
+        deltas = [d for d in deltas if d["minute"] >= since]
+        axis = time_axis(since, now, bucket)
+        idx = {t: i for i, t in enumerate(axis)}
+        pkts, drops, secs = [0] * len(axis), [0] * len(axis), [0] * len(axis)
+        for d in deltas:
+            i = idx.get(d["minute"] - d["minute"] % bucket)
+            if i is None:
+                continue
+            pkts[i] += d["pkts"] if d["pkts"] is not None else (d["decoder_pkts"] or 0)
+            drops[i] += (d["drops"] or 0) + (d["ifdrops"] or 0)
+            secs[i] += d["seconds"]
+        tot = lambda k: sum(d[k] or 0 for d in deltas) if any(d[k] is not None for d in deltas) else None
+        return {
+            "has_stats": last is not None, "last": dict(last) if last else None,
+            "kernel": any(d["pkts"] is not None for d in deltas) or bool(last and last["pkts"] is not None),
+            "bucket": bucket, "buckets": axis,
+            "pps": [round(p / s, 1) if s else None for p, s in zip(pkts, secs)],
+            "drop_pct": [round(100.0 * dr / p, 3) if p else None for dr, p in zip(drops, pkts)],
+            "drop_pct_total": enrich.drop_pct(deltas), "drop_pct_1h": enrich.drop_pct(hour),
+            "drops": tot("drops"), "ifdrops": tot("ifdrops"), "pkts": tot("pkts"), "decoder_pkts": tot("decoder_pkts"),
+            "gaps": tot("gaps"), "memcap": tot("memcap"), "ips_blocked": tot("ips_blocked"), "alerts": tot("alerts"),
+            "hours": hours,
+        }
+
+    # --- TLS-Zertifikate und Dateien ----------------------------------------------
+
+    CERT_ORDER = {"malicious": 0, "suspicious": 1, "info": 2, "ok": 3}
+
+    def _cert_assess(self, r, now):
+        r["hits"] = self.intel.assess_cert(r["fp"])
+        r["issues"] = [{"level": l, "text": t} for l, t in enrich.cert_issues(r, now)]
+        r["verdict"] = ("malicious" if r["hits"] else
+                        "suspicious" if any(i["level"] == "suspicious" for i in r["issues"]) else
+                        "info" if r["issues"] else "ok")
+        return r
+
+    def certs(self, q):
+        hours, since, now = self.window(q)
+        with self.db() as c:
+            rows = [dict(r) for r in c.execute("SELECT * FROM tls_certs WHERE last_seen >= ?", (since,))]
+            any_data = c.execute("SELECT EXISTS(SELECT 1 FROM tls_certs)").fetchone()[0]
+        counts = defaultdict(int)
+        items = []
+        for r in rows:
+            self._cert_assess(r, now)
+            counts[r["verdict"]] += 1
+            if r["verdict"] != "ok":
+                items.append(r)
+        items.sort(key=lambda r: (self.CERT_ORDER[r["verdict"]], -(r["last_seen"] or 0)))
+        return {"items": items[:500], "total": len(rows), "counts": dict(counts), "any_data": bool(any_data),
+                "feeds_loaded": self.intel.cert_feeds_loaded()}
+
+    def files(self, q):
+        hours, since, now = self.window(q)
+        with self.db() as c:
+            rows = [dict(r) for r in c.execute("SELECT * FROM files WHERE last_seen >= ? ORDER BY last_seen DESC",
+                                               (since,))]
+            any_data = c.execute("SELECT EXISTS(SELECT 1 FROM files)").fetchone()[0]
+            fileinfo = c.execute("SELECT COALESCE(SUM(count),0) n FROM events WHERE event_type='fileinfo' "
+                                 "AND minute >= ?", (since,)).fetchone()["n"]
+        for r in rows:
+            r["hits"] = self.intel.assess_hash(r["hash"], r["md5"])
+        rows.sort(key=lambda r: (not r["hits"], -(r["last_seen"] or 0)))
+        return {"items": rows[:300], "total": len(rows), "hits": sum(1 for r in rows if r["hits"]),
+                "any_data": bool(any_data), "fileinfo_events": fileinfo,
+                "feeds_loaded": self.intel.hash_feeds_loaded()}
+
+    # --- Beaconing ---------------------------------------------------------------
+
+    def beacons(self, q):
+        hours, since, now = self.window(q)
+        with self.db() as c:
+            rows = [dict(r) for r in c.execute("SELECT * FROM beacons WHERE last_seen >= ? ORDER BY n DESC LIMIT 500",
+                                               (since,))]
+            reps = self.assess_ips(c, {r["peer"] for r in rows}, keep_names=3)
+        labels = self._dev_labels([r["dev"] for r in rows])
+        for r in rows:
+            r["rep"] = compact_rep(reps.get(r["peer"]))
+            r["device"] = labels.get(r["dev"])
+        order = threatintel.VERDICT_ORDER
+        rows.sort(key=lambda r: (-order.get((r["rep"] or {}).get("verdict", "unknown"), 3), -r["n"]))
+        return {"items": rows, "hours": hours}
+
+    # --- Bericht -----------------------------------------------------------------
+
+    def report(self, q):
+        days = max(1, min(int(q.get("days", ["7"])[0]), 90))
+        now = int(time.time())
+        since = now - days * 86400
+        with self.db() as c:
+            t = c.execute("SELECT COALESCE(SUM(flows),0) flows, COALESCE(SUM(bytes),0) bytes FROM traffic "
+                          "WHERE minute >= ?", (since,)).fetchone()
+            a = c.execute(
+                "SELECT COUNT(*) total, "
+                "SUM(CASE WHEN f.sid IS NULL AND a.ctx_flag IS NULL THEN 1 ELSE 0 END) open, "
+                "SUM(CASE WHEN f.sid IS NOT NULL OR a.ctx_flag IS NOT NULL THEN 1 ELSE 0 END) harmless, "
+                "SUM(CASE WHEN a.action='blocked' THEN 1 ELSE 0 END) blocked "
+                "FROM alerts a LEFT JOIN flags f ON f.gid=a.gid AND f.sid=a.sid WHERE a.ts >= ?", (since,)).fetchone()
+            rep = defaultdict(int)
+            for _, _, n, v in self._pair_verdicts(
+                    c, "a.ts >= ? AND f.sid IS NULL AND a.ctx_flag IS NULL", (since,),
+                    "LEFT JOIN flags f ON f.gid=a.gid AND f.sid=a.sid"):
+                rep[v] += n
+            new_sigs = [dict(r) for r in c.execute(
+                "SELECT s.gid, s.sid, s.signature, s.severity, s.first_seen, "
+                "(SELECT COUNT(*) FROM alerts a WHERE a.gid=s.gid AND a.sid=s.sid AND a.ts >= ?) count "
+                "FROM signatures s WHERE s.first_seen >= ? AND NOT EXISTS "
+                "(SELECT 1 FROM flags f WHERE f.gid=s.gid AND f.sid=s.sid) ORDER BY count DESC LIMIT 50",
+                (since, since))]
+            top_sigs = [dict(r) for r in c.execute(
+                "SELECT a.gid, a.sid, a.signature, MIN(a.severity) severity, COUNT(*) count FROM alerts a "
+                "WHERE a.ts >= ? AND a.ctx_flag IS NULL AND NOT EXISTS "
+                "(SELECT 1 FROM flags f WHERE f.gid=a.gid AND f.sid=a.sid) "
+                "GROUP BY a.gid, a.sid ORDER BY count DESC LIMIT 10", (since,))]
+            anomalies = [self._anomaly_row(r) for r in c.execute(
+                "SELECT * FROM anomalies WHERE ts >= ? ORDER BY CASE severity WHEN 'high' THEN 0 "
+                "WHEN 'medium' THEN 1 ELSE 2 END, ts DESC LIMIT 200", (since,))]
+            bypass = [dict(r) for r in c.execute(
+                "SELECT dev, item, first_seen, last_seen, count FROM dev_seen WHERE kind='dns_bypass' "
+                "AND last_seen >= ? ORDER BY first_seen DESC LIMIT 50", (since,))]
+            beacons = [dict(r) for r in c.execute(
+                "SELECT * FROM beacons WHERE last_seen >= ? ORDER BY n DESC LIMIT 200", (since,))]
+            breps = self.assess_ips(c, {b["peer"] for b in beacons}, keep_names=1)
+            volume = [dict(r) for r in c.execute(
+                "SELECT dev, SUM(bytes_out) bytes_out, SUM(bytes_in) bytes_in, SUM(flows) flows FROM dev_hours "
+                "WHERE hour >= ? GROUP BY dev HAVING SUM(bytes_out) + SUM(bytes_in) > 0 "
+                "ORDER BY SUM(bytes_out) + SUM(bytes_in) DESC LIMIT 10",
+                (since - since % 3600,))]
+            sensor = enrich.drop_pct(self._sensor_deltas(c, since))
+        beacons = [b for b in beacons if (breps.get(b["peer"]) or {}).get("verdict") not in ("known", "popular")]
+        for b in beacons:
+            r = breps.get(b["peer"]) or {}
+            b["verdict"] = r.get("verdict")
+            b["name"] = r["names"][0]["name"] if r.get("names") else None
+        new_devices = [d for d in self.devices({})["devices"]
+                       if d.get("first_seen") and d["first_seen"] >= since]
+        for d in new_devices:
+            d["ip"] = d["ips"][0]["ip"] if d["ips"] else None
+            d["name"] = d.get("name") or (d.get("ip_names") and next(iter(d["ip_names"].values()))) \
+                or d.get("dhcp") or d.get("rdns")
+        labels = self._dev_labels([x["dev"] for x in anomalies + bypass + beacons + volume])
+        for x in anomalies + bypass + beacons + volume:
+            lab = labels.get(x["dev"]) or {}
+            x["device"] = lab.get("name") or (lab.get("ips") or [x["dev"]])[0]
+            x["device_info"] = lab
+        sev = defaultdict(int)
+        for x in anomalies:
+            sev[x["severity"]] += 1
+        feed_errors = [{"name": f["name"], "error": f["error"]} for f in self.intel.status()["feeds"]
+                       if f["enabled"] and f["error"]]
+        return {
+            "days": days, "from": since, "to": now,
+            "totals": {"flows": t["flows"], "bytes": t["bytes"], "alerts": a["total"] or 0,
+                       "alerts_open": a["open"] or 0, "alerts_harmless": a["harmless"] or 0,
+                       "alerts_blocked": a["blocked"] or 0,
+                       "rep_bad": rep.get("malicious", 0) + rep.get("suspicious", 0),
+                       "rep_malicious": rep.get("malicious", 0)},
+            "new_devices": new_devices, "new_signatures": new_sigs, "top_signatures": top_sigs,
+            "anomalies": anomalies, "anomaly_counts": dict(sev), "dns_bypass": bypass, "beacons": beacons,
+            "volume": volume, "sensor": {"drop_pct": sensor}, "feed_errors": feed_errors,
+        }
+
+    # --- Benachrichtigungen --------------------------------------------------------
+
+    def notify_settings(self, q):
+        cfg = self.cfg
+        n = self.notifier
+        return {"notify_url": notify.url(cfg),
+                "legacy": bool((cfg.get("anomaly_notify_url") or "").strip() and not (cfg.get("notify_url") or "").strip()),
+                "alert_notify": cfg.get("alert_notify", "malicious"),
+                "anomaly_notify_min_severity": cfg.get("anomaly_notify_min_severity", "medium"),
+                "report_weekly": bool(cfg.get("report_weekly")),
+                "last_error": n.last_error if n else None, "last_sent": n.last_sent if n else None}
+
+    def save_notify(self, body):
+        changes = userdata._clean_settings({k: body[k] for k in userdata.NOTIFY_KEYS if k in body})
+        if changes:
+            self._write_config(changes)
+            self.cfg.update(changes)
+        return self.notify_settings({})
+
+    def notify_test(self, body):
+        target = str(body.get("notify_url") or "").strip() or None
+        if target:
+            userdata._clean_settings({"notify_url": target})
+        err = notify.send(self.cfg, "Suricata Dashboard: Test",
+                          "Testnachricht vom Suricata Dashboard. Benachrichtigungen kommen an.",
+                          tags="white_check_mark", target=target)
+        if err:
+            raise ValueError("Senden fehlgeschlagen: %s" % err)
+        return {"ok": True}
+
+    def notify_report(self, body):
+        if not self.notifier:
+            raise ValueError("Benachrichtigungen sind nicht aktiv")
+        err = self.notifier.send_report(max(1, min(int(body.get("days", 7)), 90)))
+        if err:
+            raise ValueError("Senden fehlgeschlagen: %s" % err)
+        return {"ok": True}
+
+    def intel_set_key(self, body):
+        changes = userdata._clean_settings({"abusech_auth_key": body.get("key", "")})
+        self._write_config(changes)
+        self.cfg.update(changes)
+        if changes["abusech_auth_key"]:
+            for fid, f in self.intel.feeds.items():
+                if f.get("auth") and f["enabled"]:
+                    self.intel.request_update(fid)
+        return self.intel_status({})
+
 
 # --------------------------------------------------------------------------
 # HTTP
@@ -2547,7 +2961,7 @@ class Api:
 PUBLIC_STATIC = {"/login", "/login.html", "/style.css"}
 # GET-Routen, die nur Admins sehen duerfen (Dateisystem, Benutzer, Server-Konfiguration)
 ADMIN_GET = {"/api/settings", "/api/settings/check", "/api/settings/find", "/api/users", "/api/https",
-             "/api/rules", "/api/rules/suggest",
+             "/api/rules", "/api/rules/suggest", "/api/notify",
              "/api/userdata/export", "/api/userdata/backups", "/api/userdata/backup"}
 FORBIDDEN_MSG = "Nur Administratoren dürfen das. Dein Konto hat die Rolle „Nur lesen“."
 
@@ -2611,6 +3025,12 @@ def make_handler(api, auth, is_tls=False):
         "/api/anomalies/device": api.anomaly_device,
         "/api/rules": api.rules_status,
         "/api/rules/suggest": api.rules_suggest,
+        "/api/sensor": api.sensor,
+        "/api/certs": api.certs,
+        "/api/files": api.files,
+        "/api/beacons": api.beacons,
+        "/api/report": api.report,
+        "/api/notify": api.notify_settings,
     }
     post_routes = {
         "/api/flags": api.set_flag,
@@ -2631,6 +3051,10 @@ def make_handler(api, auth, is_tls=False):
         "/api/rules/modify": api.rules_modify,
         "/api/rules/reload": api.rules_reload,
         "/api/rules/settings": api.rules_save_settings,
+        "/api/notify": api.save_notify,
+        "/api/notify/test": api.notify_test,
+        "/api/notify/report": api.notify_report,
+        "/api/intel/authkey": api.intel_set_key,
     }
     open_admin = {"username": "", "role": "admin", "must_change": False}
 
@@ -2930,6 +3354,7 @@ def main():
     conn = connect(cfg["db_path"])
     conn.executescript(SCHEMA)
     conn.executescript(anomaly.SCHEMA)
+    anomaly.migrate(conn)
     conn.executescript(rdns.SCHEMA)
     ctxflags.migrate(conn)
     conn.close()
@@ -2941,11 +3366,12 @@ def main():
         log.warning("Anmeldung abgeschaltet (\"auth\": false) - jeder im Netz hat vollen Zugriff!")
 
     ingestor = Ingestor(cfg)
-    ingestor.start()
     intel = ThreatIntel(cfg, connect)
     intel.start()
+    ingestor.intel = intel
     if ingestor.profiler:
         ingestor.profiler.intel = intel
+    ingestor.start()
 
     mimetypes.add_type("application/javascript", ".js")
     api = Api(cfg, ingestor, intel)
@@ -2955,7 +3381,12 @@ def main():
     api.backup.start()
     if cfg.get("anomaly_detection", True):
         api.detector = anomaly.Detector(cfg, connect)
+        api.detector.intel = intel
+        api.detector.assess = lambda c, ips: api.assess_ips(c, ips, keep_names=3)
+        api.detector.labels = api._dev_labels
         api.detector.start()
+    api.notifier = notify.Notifier(cfg, connect, api)
+    api.notifier.start()
     if cfg["reverse_dns"]:
         rdns.Resolver(cfg, connect).start()
     _DB_PATH[0] = cfg["db_path"]

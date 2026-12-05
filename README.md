@@ -48,7 +48,9 @@ A lightweight web dashboard for Suricata (IPS/IDS) on a Raspberry Pi, similar in
   - The **alert list** has a reputation column and a filter, e.g. "hide known services" or "block list hits only".
   - The **details** of an alert show the rating with its reasons, network operator and all host names.
   - On the **overview**, a tile counts open alerts with a block list hit.
-  - The **Threat-Feeds** tab shows the state of every feed and has a lookup for single IPs or domains. Feeds can be disabled or refreshed there.
+  - The **Threat-Feeds** tab shows the state of every feed and has a lookup for IPs, domains, JA3/JA4 fingerprints, certificate SHA1s, file hashes and MAC addresses. Feeds can be disabled or refreshed there.
+  - Further lists: **abuse.ch SSLBL** certificate fingerprints, **URLhaus** (malware hosts) and **MalwareBazaar** (malware file hashes), HaGeZi lists of **new DGA domains** and (optional, large) **newly registered domains**, and HaGeZi lists of **DNS-over-HTTPS resolvers**. A DoH resolver is not rated as bad; it gets a „DoH“ badge and is used to detect devices that bypass the local DNS.
+  - URLhaus and MalwareBazaar have needed a free **abuse.ch Auth-Key** since October 2026. Sign in at [auth.abuse.ch](https://auth.abuse.ch/), create a key and enter it in the Threat-Feeds tab (or as `abusech_auth_key` in `config.json`). Without a key these two feeds are skipped; everything else works.
 - **Live view („Live“):** shows the devices on the network and their current connections as a graph, updated every second. The view is off until you start it with the switch.
   - Blue circles are local devices. The name comes from DHCP, otherwise the IP is shown; the number inside is the number of connections. The small dots are the peers. Their colour shows the reputation, the label shows domain, protocol/port and network operator. Purple diamonds are multicast/broadcast (mDNS, SSDP …).
   - On an alert, device and peer get a pulsing red ring and the signature is shown at the dot. Such connections stay visible for at least 2 minutes.
@@ -61,11 +63,16 @@ A lightweight web dashboard for Suricata (IPS/IDS) on a Raspberry Pi, similar in
   - MAC addresses come from the `ether` field in eve.json (set `ethernet: yes` for the `eve-log` in `suricata.yaml`, Suricata 7+) and from DHCP events, which also provide the host name the device reports itself. That name is shown as long as no own name is set.
   - Devices without a DHCP host name get their name from **reverse DNS**. The dashboard asks the DNS server of the machine it runs on, so that should be the one that knows your local names (usually the router or Pi-hole). Automatically generated names such as `PC-192-168-178-20` are ignored. Can be turned off with `"reverse_dns": false`.
   - Priority: name of the MAC > name of the IP > DHCP host name > reverse DNS.
+  - The **vendor** of a device is derived from its MAC address (Wireshark's `manuf` list, refreshed monthly), e.g. „Espressif“ for many IoT plugs or „Raspberry Pi Trading“. Random (locally administered) MAC addresses, as used by phones for Wi-Fi privacy, have no vendor and are shown as such in the lookup.
   - Devices can also be added by hand via MAC or IP before they first appear.
 - **Anomalies („Anomalien“):** the dashboard learns the normal behaviour of every local device and warns about significant deviations, e.g. data exfiltration, scans, new destination countries or services. See [Anomaly detection](#anomaly-detection).
-- **Fingerprints:** all TLS/QUIC fingerprints seen (JA3, JA3S, JA4, JA4S), checked against public lists. See [TLS fingerprints](#tls-fingerprints-ja3--ja4).
-- **Status:** read progress of the log files, database size, event types.
-- **Settings („Einstellungen“):** change the paths to `eve.json` and `fast.log`, the alert source and the rules paths in the browser, manage users, enable HTTPS, export/import user data (see [Backup, restore and update](#backup-restore-and-update)).
+- **Fingerprints:** all TLS/QUIC fingerprints seen (JA3, JA3S, JA4, JA4S), checked against public lists. See [TLS fingerprints](#tls-fingerprints-ja3--ja4). Below them:
+  - **TLS certificates („TLS-Zertifikate“):** server certificates checked against the abuse.ch SSLBL list and for anomalies: self-signed, expired, not yet valid, or issued within the last 3 days. See [Certificates, files and sensor](#certificates-files-and-sensor).
+  - **Transferred files („Übertragene Dateien“):** files Suricata saw in unencrypted connections (HTTP, SMB, FTP, SMTP …), with their SHA256 checked against MalwareBazaar.
+- **Report („Bericht“):** summary of the last 7 or 30 days: connections and data, open/harmless/blocked alerts, block list hits, anomalies, new devices and signatures, devices that bypass the local DNS, regular connections, data volume per device and packet loss. Can be sent as a weekly report, see [Notifications](#notifications).
+- **Status:** state of the Suricata sensor (packets per second, packet loss, TCP gaps, memory limits), read progress of the log files, database size, event types. If Suricata loses more than 1 % of the packets within an hour, a banner on every page warns about it.
+- **Settings („Einstellungen“):** change the paths to `eve.json` and `fast.log`, the alert source and the rules paths in the browser, manage users, enable HTTPS, set up notifications, export/import user data (see [Backup, restore and update](#backup-restore-and-update)).
+- **Notifications („Benachrichtigungen“):** alerts with a block list hit, anomalies and a weekly report to your phone via [ntfy](https://ntfy.sh) or any webhook. See [Notifications](#notifications).
 - **Login:** like Pi-hole, the dashboard is password protected. Any number of users with the role **Administrator** or **Nur lesen** (read only). See [Login and users](#login-and-users).
 - **HTTPS** with an automatically generated certificate or your own (e.g. Let's Encrypt), see [HTTPS](#https).
 - Light and dark mode, automatic refresh every 30 s, works on phones.
@@ -217,7 +224,7 @@ To use ports 443/80 instead of 8443/8080: `"https_port": 443, "listen_port": 80`
 The dashboard builds a behaviour profile for every device on the local network. After a learning phase it warns when a device deviates significantly. It does not use an "AI" model but simple rules: every warning can be explained with concrete numbers ("sent 200 MB in one hour, previously at most 25 KB").
 
 **What is observed** (from `flow`, `dns` and `tls` events):
-- per hour: connections, bytes sent and received, external peers, local devices contacted, distinct destination ports, DNS queries
+- per hour: connections, bytes sent and received, external peers, local devices contacted, distinct destination ports, DNS queries, failed DNS queries (NXDOMAIN) and how many of them look randomly generated
 - what a device "knows": destination ports on the internet, protocols, destination countries (via the IP→network operator table), domains (from DNS and TLS SNI), services used in the LAN and services reachable from outside
 
 A device is its MAC address if known and not shared by several IPs, otherwise its IPv4 address. That way the profile survives a new IP from DHCP. IPv6 addresses without a known MAC are ignored because privacy addresses change daily.
@@ -231,6 +238,10 @@ A device is its MAC address if known and not shared by several IPs, otherwise it
 | Volume | An hourly value is above 3× the 99th percentile and above 1.2× the maximum of the last 14 days, and above a minimum (e.g. 50 MB sent, 10 local devices, 30 ports). Examples: data exfiltration, network or port scan, DNS flood | medium/high |
 | New | A service newly reachable from outside, a new service in the LAN, a new destination port, a new destination country, a new protocol or a new domain. Only reported when the device rarely shows something new in that category. A smart plug suddenly contacting a new country triggers a warning, a laptop with new domains every day does not. | low to high |
 | Time of day | Significant activity at an hour when the device was never active in the past weeks (only for devices that are not active around the clock) | low |
+| DNS bypass | The device uses DNS past the local resolver: a DNS server on the internet (port 53), DNS-over-TLS (port 853) or a known DNS-over-HTTPS resolver (by TLS SNI or IP list). Reported once per destination, **also during the learning phase**. Useful next to a Pi-hole: which device resolves past it? | medium |
+| DGA | At least 10 failed DNS queries (NXDOMAIN) within one hour for random-looking domain names, typical of malware with a domain generation algorithm. The names are judged by length, entropy, vowels, runs of consonants and digits. No learning phase needed. (Domains that resolve and are on the HaGeZi DGA list are rated „auffällig“ by the reputation instead.) | medium, high from 40 |
+| Beaconing | A device contacts the same external peer at very regular intervals: at least 10 connections over at least one hour, interval at least 10 s, at least 80 % of the gaps matching (missed contacts allowed). Malware checks in with its command-and-control server like this. Peers that are a known service or in the Tranco top list are ignored, since updates and cloud services do the same. The „Anomalien“ tab also lists all regular connections of the last 24 h. | low, medium/high with a bad reputation |
+| Malware lists | A TLS certificate on the SSLBL list or a transferred file on MalwareBazaar (last 2 days) | high |
 
 **In the „Anomalien“ tab:**
 - open warnings with their reasons; admins can mark them as done („erledigt“) or choose „nicht mehr melden“ (stop reporting, e.g. "new domain" for the laptop)
@@ -239,12 +250,44 @@ A device is its MAC address if known and not shared by several IPs, otherwise it
 
 The number on the tab shows open warnings. New warnings are also logged (`journalctl -u suricata-dashboard`). Mutes are part of the backed-up user data.
 
-**Phone notifications (optional):** put e.g. `"anomaly_notify_url": "https://ntfy.sh/a-long-secret-topic"` in `config.json` and subscribe to the same topic in the [ntfy app](https://ntfy.sh). The dashboard sends new warnings from severity `anomaly_notify_min_severity` (default `medium`) as plain text via HTTP POST. Any other webhook that accepts plain text works too. On ntfy.sh the topic name acts like a password.
+**Phone notifications (optional):** new warnings from severity `anomaly_notify_min_severity` (default `medium`) can be sent to your phone, see [Notifications](#notifications).
 
 **Limits:**
 - The dashboard learns what was normal during the learning phase. If a device was already compromised then, that counts as normal.
 - Devices whose traffic Suricata does not see (e.g. on the same switch segment without a mirror port) have no or only a partial profile.
 - Updates, new apps or holidays occasionally cause warnings. That is what "done" and "stop reporting" are for.
+
+## Notifications
+
+Settings → „Benachrichtigungen“ (or `notify_url` in `config.json`). Every message is a plain text HTTP POST with ntfy headers (title, priority, tags), so it works with the [ntfy app](https://ntfy.sh) and any webhook that accepts plain text. For ntfy.sh, make up a long secret topic, enter `https://ntfy.sh/<topic>` and subscribe to the same topic in the app. The topic name acts like a password. A self-hosted ntfy server works the same way.
+
+- **Alerts** („Alerts sofort melden“): new alerts are reported within a minute after they are read, if the peer is on a block list (`alert_notify: "malicious"`, default) or on a block list or rated suspicious (`"suspicious"`). Signatures marked as harmless (including in context) are never reported. The same signature between the same IPs is reported at most every 6 hours. Alerts that existed before notifications were switched on are not reported afterwards.
+- **Anomalies** from the chosen severity (see [Anomaly detection](#anomaly-detection)).
+- **Weekly report** (`report_weekly: true`): on Mondays from 8:00 a summary of the last 7 days, the same as the „Bericht“ tab. „Bericht jetzt senden“ sends it right away.
+
+„Testnachricht senden“ checks the URL. An existing `anomaly_notify_url` is used as long as no `notify_url` is set.
+
+## Certificates, files and sensor
+
+These views need a few settings in the `eve-log` of `/etc/suricata/suricata.yaml`. Suricata has to be restarted afterwards.
+
+```yaml
+outputs:
+  - eve-log:
+      types:
+        - tls:
+            extended: yes        # fingerprint, subject, issuerdn, notbefore, notafter
+        - files:
+            force-hash: [md5, sha256] # file hashes for MalwareBazaar
+        - stats:
+            totals: yes
+            threads: no
+            deltas: no
+```
+
+- **Certificates:** with `extended: yes` every TLS event contains the SHA1 fingerprint and the validity of the server certificate (TLS 1.3 encrypts the certificate, so Suricata only sees certificates of TLS 1.2 and older connections; many malware servers and IoT devices still use them). Self-signed certificates are normal for routers, NAS and cameras in the LAN; only certificates of servers on the internet are rated.
+- **Files:** Suricata only sees files in unencrypted protocols. MalwareBazaar contains the hashes of the last 48 hours, so it catches current waves, not old malware. The events appear as `event_type: fileinfo`.
+- **Sensor:** `stats` events appear every 8 seconds by default (`stats.interval`). The dashboard stores one snapshot per minute. Packet loss is `capture.kernel_drops` relative to `capture.kernel_packets`; in IPS mode with NFQUEUE the kernel does not count drops, so only processed packets are shown. Typical causes of loss on a Raspberry Pi: too little CPU, too small ring buffers (`af-packet` → `ring-size`) or too many rules.
 
 ## TLS fingerprints (JA3 / JA4)
 
@@ -377,19 +420,22 @@ The shipped configuration is called `config.example.json`, so copying the progra
 | `reverse_dns` | `true` | Look up names of local devices via reverse DNS |
 | `anomaly_detection` | `true` | Behaviour profiles and anomaly warnings |
 | `anomaly_learning_days` | `7` | Learning phase per device in days (at least 3 active days) |
-| `anomaly_notify_url` | `""` | Optional: send new warnings via HTTP POST (e.g. ntfy.sh) |
-| `anomaly_notify_min_severity` | `medium` | Minimum severity to send: `low`, `medium` or `high` |
+| `notify_url` | `""` | Target for notifications via HTTP POST (e.g. `https://ntfy.sh/<secret-topic>`), also in the settings. Falls back to `anomaly_notify_url` |
+| `alert_notify` | `malicious` | Report new alerts: `off`, `malicious` (block list hit) or `suspicious` (also suspicious peers) |
+| `anomaly_notify_min_severity` | `medium` | Minimum severity of anomalies to send: `low`, `medium` or `high` |
+| `report_weekly` | `false` | Send a weekly report on Mondays from 8:00 |
+| `abusech_auth_key` | `""` | Free abuse.ch Auth-Key for URLhaus and MalwareBazaar (also in the Threat-Feeds tab) |
 | `rules_dir` | `/var/lib/suricata/rules` | Directory with the official/external rules (also in the settings) |
 | `local_rules` | `/etc/suricata/rules/local.rules` | Your own rules file the dashboard writes to (also in the settings) |
 | `suricata_yaml` | `/etc/suricata/suricata.yaml` | Read to check `rule-files` (also in the settings) |
 | `rules_reload` | `suricatasc` | `suricatasc`, `usr2` or `none` (also in the settings) |
-| `custom_feeds` | `[]` | Your own lists, e.g. `[{"id": "mine", "name": "My list", "url": "https://…/ips.txt", "kind": "ip", "category": "malicious", "interval_h": 12}]`. `kind` is `ip` (IP/CIDR per line), `domain`, `ja3` or `ja4` (hash per line, optionally `,label`); `category` is `malicious` or `suspicious`. |
+| `custom_feeds` | `[]` | Your own lists, e.g. `[{"id": "mine", "name": "My list", "url": "https://…/ips.txt", "kind": "ip", "category": "malicious", "interval_h": 12}]`. `kind` is `ip` (IP/CIDR per line), `domain`, `ja3` or `ja4` (hash per line, optionally `,label`), `cert` (SHA1 per line) or `hash` (SHA256/MD5 per line); `category` is `malicious` or `suspicious`. |
 
 The database is `data/suricata.db`. It also contains your harmless marks, device names and users. For backups, the export (see above) is better suited than a copy of the database.
 
 ### So that all charts are filled
 
-In `/etc/suricata/suricata.yaml` these types should be enabled in the `eve-log` (the default in most installations): `flow`, `dns`, `tls`, `http`, `dhcp` for device names (and `ethernet: yes` for MAC addresses), and `alert` for `alert_source: eve`. With `alert_source: fastlog`, `fast` (fast.log) must be enabled as well.
+In `/etc/suricata/suricata.yaml` these types should be enabled in the `eve-log` (the default in most installations): `flow`, `dns`, `tls`, `http`, `dhcp` for device names (and `ethernet: yes` for MAC addresses), and `alert` for `alert_source: eve`. For certificates, files and the sensor view see [Certificates, files and sensor](#certificates-files-and-sensor). With `alert_source: fastlog`, `fast` (fast.log) must be enabled as well.
 
 ## Notes
 
@@ -424,6 +470,8 @@ backend/auth.py             users, login, sessions (also a command line tool)
 backend/tls.py              HTTPS, self-signed certificate, redirect
 backend/userdata.py         export/import and automatic backup of user data, database backup
 backend/anomaly.py          behaviour profiles of local devices and anomaly detection
+backend/enrich.py           heuristics: DGA names, beaconing, certificate checks, Suricata stats
+backend/notify.py           notifications (ntfy/webhook): alerts, weekly report
 backend/ctxflags.py         harmless marks with context (signature only for certain peers)
 backend/rdns.py             names of local devices via reverse DNS
 backend/rules.py            own blocking rules: build, read/write local.rules, check suricata.yaml, reload
@@ -457,9 +505,11 @@ All calls except `POST /api/login` need the session cookie (otherwise `401`). Mo
 `POST /api/login {"username":"admin","password":"…","remember":true}` · `POST /api/logout` · `GET /api/me` · `POST /api/me/password {"old":"…","new":"…"}`
 `GET /api/users` · `POST /api/users {"op":"add|role|password|delete|logout","username":"…","password":"…","role":"admin|viewer","must_change":true}`
 `GET /api/rules` · `GET /api/rules/suggest?alert_id=<id>` or `?gid=1&sid=<sid>` · `POST /api/rules/build` (preview, writes nothing) and `POST /api/rules/add {"kind":"sig|ip|domain","action":"drop|reject","sid":2013028,"ip":"…","domain":"…","note":"…","reload":true}` · `POST /api/rules/modify {"sid":1000002,"op":"enable|disable|delete"}` · `POST /api/rules/reload` · `POST /api/rules/settings {"rules_dir":"…","local_rules":"…","suricata_yaml":"…","rules_reload":"suricatasc|usr2|none"}`
-`GET /api/anomalies?status=open|all&days=30` · `GET /api/anomalies/device?dev=<MAC|IP>` · `POST /api/anomalies/ack {"ids":[1,2]}` or `{"all":true}` · `POST /api/anomalies/mute {"dev":"…","kind":"new|volume|time","metric":"domain","mute":true}` · `POST /api/anomalies/check`
+`GET /api/anomalies?status=open|all&days=30` · `GET /api/anomalies/device?dev=<MAC|IP>` · `POST /api/anomalies/ack {"ids":[1,2]}` or `{"all":true}` · `POST /api/anomalies/mute {"dev":"…","kind":"new|volume|time|dga|beacon|intel","metric":"domain","mute":true}` · `POST /api/anomalies/check`
 `GET /api/userdata/export?users=0|1` · `POST /api/userdata/import {"data":{…export…},"sections":["device_names","settings"],"mode":"merge|replace"}` · `GET /api/userdata/backups` · `GET /api/userdata/backup?name=…` · `POST /api/userdata/backup_now`
-`GET /api/fingerprints?hours=24` · `POST /api/fingerprints/note {"type":"ja4","fp":"t13d…","label":"Home Assistant","harmless":true}` · `GET /api/intel/lookup?q=<IP|domain|JA3|JA4>`
+`GET /api/fingerprints?hours=24` · `POST /api/fingerprints/note {"type":"ja4","fp":"t13d…","label":"Home Assistant","harmless":true}` · `GET /api/intel/lookup?q=<IP|domain|JA3|JA4|cert SHA1|file SHA256|MAC>`
+`GET /api/sensor?hours=24` · `GET /api/certs?hours=24` · `GET /api/files?hours=24` · `GET /api/beacons?hours=24` · `GET /api/report?days=7`
+`GET /api/notify` · `POST /api/notify {"notify_url":"…","alert_notify":"off|malicious|suspicious","anomaly_notify_min_severity":"medium","report_weekly":true}` · `POST /api/notify/test {"notify_url":"…"}` · `POST /api/notify/report {"days":7}` · `POST /api/intel/authkey {"key":"…"}` (empty key removes it)
 `GET /api/https` · `POST /api/https {"enabled":true,"https_port":8443,"http_redirect":true,"regenerate":false}` (restarts the service)
 
 `GET /api/summary|traffic|protocols|top|alerts|alerts/timeline|signatures|flags|status|event_types?hours=24`

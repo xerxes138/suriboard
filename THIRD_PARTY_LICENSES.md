@@ -18,4 +18,5 @@ Full license texts:
 
 The dashboard downloads public threat feeds at runtime (see the Threat-Feeds tab and the README).
 They are not part of this repository and each comes with its own terms of use; for example
-Spamhaus DROP may only be used non-commercially or at small scale.
+Spamhaus DROP may only be used non-commercially or at small scale. The abuse.ch feeds (SSLBL, URLhaus, MalwareBazaar) need a personal Auth-Key
+and are subject to the abuse.ch terms of use; the MAC vendor list comes from Wireshark's `manuf` file.

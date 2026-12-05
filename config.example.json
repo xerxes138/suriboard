@@ -13,5 +13,10 @@
   "rules_dir": "/var/lib/suricata/rules",
   "local_rules": "/etc/suricata/rules/local.rules",
   "suricata_yaml": "/etc/suricata/suricata.yaml",
-  "rules_reload": "suricatasc"
+  "rules_reload": "suricatasc",
+  "notify_url": "",
+  "alert_notify": "malicious",
+  "anomaly_notify_min_severity": "medium",
+  "report_weekly": false,
+  "abusech_auth_key": ""
 }

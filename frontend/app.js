@@ -68,7 +68,7 @@
     { h: 168, label: "7 Tage" }, { h: 720, label: "30 Tage" },
   ];
   const REFRESH_MS = 30000;
-  const FRONTEND_VERSION = "1.13.0";
+  const FRONTEND_VERSION = "1.14.0";
 
   async function api(path, opts) {
     const r = await fetch(path, { credentials: "same-origin", ...(opts || {}) });
@@ -429,6 +429,7 @@
     const extra = withName && r.verdict !== "popular" && r.name ? r.name : null;
     return html`<span class="rep-wrap" title=${title}>
       <span class=${"rep " + r.verdict}>${v.icon ? v.icon + " " : ""}${repText(r)}</span>
+      ${r.doh ? html`<span class="badge" title="DNS-over-HTTPS-Resolver: Geräte, die hierhin verbinden, umgehen den lokalen DNS">DoH</span>` : null}
       ${extra ? html`<span class="cat rep-name">${extra}</span>` : null}</span>`;
   }
 
@@ -584,6 +585,7 @@
         <span class=${"rep " + a.verdict}>${v.icon ? v.icon + " " : ""}${v.label}</span>
       </div>
       ${a.asn && html`<div class="cat">AS${a.asn.asn} · ${a.asn.name}${a.asn.country ? " · " + a.asn.country : ""}</div>`}
+      ${a.doh && html`<div class="cat">DNS-over-HTTPS-Resolver – Geräte, die hierhin verbinden, umgehen den lokalen DNS.</div>`}
       <ul class="reasons">${a.reasons.filter((r) => r.level !== "info").map((r, i) => html`<li key=${i} class=${"lvl-" + (LEVEL_CLASS[r.level] || "unknown")}>${r.text}</li>`)}
         ${!a.reasons.some((r) => r.level !== "info") ? html`<li class="lvl-unknown">Auf keiner geladenen Liste, kein bekannter Dienst.</li>` : null}</ul>
       ${a.names && a.names.length ? html`<div class="hostnames">${a.names.map((n) => html`
@@ -1305,6 +1307,7 @@
     return html`<div class="dev-label">
       <div><b>${d.name || (d.ips && d.ips[0]) || dev}</b></div>
       <div class="cat mono">${[d.name ? (d.ips || []).slice(0, 2).join(", ") : (d.ips || []).slice(1, 2).join(", "), d.mac].filter(Boolean).join(" · ")}</div>
+      ${d.vendor && html`<div class="cat">${d.vendor}</div>`}
     </div>`;
   }
 
@@ -1312,6 +1315,13 @@
     const d = a.detail || {};
     if (a.kind === "volume") return T("{v} in der Stunde ab {t} · sonst höchstens {max}, meist {med}", { v: fmtMetric(a.metric, d.value), t: fmtTime(d.hour), max: fmtMetric(a.metric, d.max), med: fmtMetric(a.metric, d.median) });
     if (a.kind === "time") return T("{n} Verbindungen um {h} Uhr · in den letzten {d} Tagen um diese Zeit an {s} Tag(en) aktiv", { n: fmtNum(d.flows), h: d.hour_of_day, d: d.days, s: d.seen_days });
+    if (a.kind === "dga") return T("{n} zufällig wirkende Domains ohne Antwort (NXDOMAIN) in der Stunde ab {t}", { n: fmtNum(d.value), t: fmtTime(d.hour) }) +
+      ((d.items || []).length ? ", " + T("z. B. {x}", { x: d.items.slice(0, 5).join(", ") }) : "");
+    if (a.kind === "beacon") return T("{n} Verbindungen zu {peer} {port} alle {i} (± {j} s)", {
+      n: fmtNum(d.n), peer: d.peer + (d.names && d.names.length ? " (" + d.names[0] + ")" : ""), port: d.port, i: fmtInterval(d.interval),
+      j: LANG === "en" ? d.jitter : String(d.jitter).replace(".", ",") }) + (d.asn ? " · " + d.asn : "");
+    if (a.kind === "intel" && a.metric === "cert") return T("{host} benutzt ein Zertifikat von {x}", { host: (d.sni ? d.sni + " (" + d.server + ")" : d.server), x: d.labels }) + " · " + (d.feeds || []).join(", ");
+    if (a.kind === "intel" && a.metric === "file") return T("Datei {f} von {src}: {x}", { f: d.filename || (d.hash || "").slice(0, 16), src: d.host || d.peer, x: d.labels }) + " · " + (d.feeds || []).join(", ");
     if (a.kind === "new") {
       const cat = (labels && labels[a.metric]) || a.metric;
       const what = d.total ? T("{n} neue: {list}", { n: d.total, list: (d.items || []).slice(0, 8).join(", ") + (d.total > 8 ? " …" : "") }) : (d.items || [a.item]).join(", ");
@@ -1393,7 +1403,9 @@
 
   function muteLabel(m, data) {
     const what = m.kind === "new" ? T("Neues: {x}", { x: tr((data.novelty_labels || {})[m.metric] || m.metric) })
-      : m.kind === "volume" ? T("Menge: {x}", { x: tr((data.metric_labels || {})[m.metric] || m.metric) }) : T("Ungewöhnliche Uhrzeit");
+      : m.kind === "volume" ? T("Menge: {x}", { x: tr((data.metric_labels || {})[m.metric] || m.metric) })
+      : m.kind === "dga" ? T("Zufällige Domains (DGA)") : m.kind === "beacon" ? T("Regelmäßige Verbindungen")
+      : m.kind === "intel" ? T("Treffer auf Malware-Listen") : T("Ungewöhnliche Uhrzeit");
     return what + (m.metric === "*" ? " (alle)" : "");
   }
 
@@ -1409,7 +1421,7 @@
       reload();
     };
     const mute = (a) => {
-      const what = a.kind === "new" ? "„" + a.title + "“" : a.kind === "volume" ? "„" + a.title + "“" : "Aktivität zu ungewöhnlicher Uhrzeit";
+      const what = a.kind === "time" ? tr("Aktivität zu ungewöhnlicher Uhrzeit") : "„" + tr(a.title) + "“";
       if (confirm(T("„{x}“ für dieses Gerät nicht mehr melden? (Lässt sich im Geräteprofil rückgängig machen.)", { x: what })))
         act("/api/anomalies/mute", { dev: a.dev, kind: a.kind, metric: a.metric });
     };
@@ -1451,7 +1463,7 @@
             </tr>`)}</tbody>
           </table></div>`}
         ${data && html`<div class="cat" style=${{ marginTop: 10 }}>
-          Neue Warnungen stehen auch im Log${data.notify ? " und werden per Benachrichtigung verschickt" : " (Benachrichtigung aufs Handy: anomaly_notify_url in config.json, siehe README)"}.
+          ${data.notify ? T("Neue Warnungen stehen auch im Log und werden per Benachrichtigung verschickt.") : T("Neue Warnungen stehen auch im Log (Benachrichtigung aufs Handy: Einstellungen → Benachrichtigungen).")}
           ${data.last_run ? " " + T("Letzte Prüfung {x}.", { x: fmtAgo(data.last_run) }) : ""}
           ${isAdmin && data.enabled ? html` <button class="link" onClick=${() => act("/api/anomalies/check", {})}>Jetzt prüfen</button>` : null}</div>`}
       </div>
@@ -1477,8 +1489,11 @@
         <div class="cat" style=${{ marginTop: 12 }}>
           <b>So wird geprüft:</b> Mengen (gesendete Daten, Verbindungen, Gegenstellen, lokale Geräte, Ports, DNS) gegen das Maximum und den 99-%-Wert der letzten 14 Tage ·
           neue Ziel-Ports, Länder, Domains, LAN-Dienste und von außen erreichbare Dienste – aber nur bei Geräten, die in der Kategorie sonst selten Neues zeigen ·
-          Aktivität zu Uhrzeiten, zu denen das Gerät sonst nie aktiv ist. Eine Warnung ist ein Hinweis zum Nachsehen, kein Beweis.</div>
+          Aktivität zu Uhrzeiten, zu denen das Gerät sonst nie aktiv ist.
+          Ohne Lernphase: viele zufällig wirkende Domains ohne Antwort (DGA-Malware), auffällig regelmäßige Verbindungen (Beaconing), DNS am lokalen Resolver vorbei (DoH, DoT, DNS-Server im Internet)
+          und übertragene Dateien oder TLS-Zertifikate auf Malware-Listen. Eine Warnung ist ein Hinweis zum Nachsehen, kein Beweis.</div>
       </div>
+      <${BeaconsCard} tick=${tick} />
       ${profile && html`<${DeviceProfile} dev=${profile} isAdmin=${isAdmin} onClose=${() => setProfile(null)} onChanged=${reload} />`}
     </div>`;
   }
@@ -1577,7 +1592,7 @@
     const hidden = data ? data.items.filter((a) => a.harmless).length : 0;
 
     return html`<div>
-      <div class="card">
+      <div class="card mb">
         <div class="card-head">
           <div>
             <h2>TLS-Fingerprints</h2>
@@ -1629,6 +1644,8 @@ outputs:
           ${Object.entries(data.types).map(([t, n]) => fmtNum(n) + " " + FP_TYPE_LABEL[t]).join(" · ")} im Zeitraum.
           „NEU“ = erstmals in den letzten ${data.new_hours} Std gesehen. JA3 ist nicht eindeutig – verschiedene Programme können denselben Hash haben. Ein Treffer ist ein Hinweis, kein Beweis: Gerät und Ziele ansehen.</div>` : null}
       </div>
+      <${CertsCard} hours=${hours} tick=${tick} />
+      <${FilesCard} hours=${hours} tick=${tick} />
       ${edit && html`<${FpNoteDialog} target=${edit} onClose=${() => setEdit(null)}
         onDone=${() => { setEdit(null); setLocal((x) => x + 1); refresh(); }} />`}
     </div>`;
@@ -1685,7 +1702,7 @@ outputs:
     const s = q.trim().toLowerCase();
     const list = data && data.devices.filter((d) => {
       if (onlyNamed && !d.name) return false;
-      return !s || [d.name, d.dhcp, d.rdns, d.mac, ...d.ips.map((h) => h.ip)].some((x) => x && x.toLowerCase().includes(s));
+      return !s || [d.name, d.dhcp, d.rdns, d.mac, d.vendor, ...d.ips.map((h) => h.ip)].some((x) => x && x.toLowerCase().includes(s));
     });
     const add = async (e) => {
       e.preventDefault();
@@ -1717,7 +1734,7 @@ outputs:
           Auch <span class="mono">dhcp</span>-Events liefern MAC-Adresse und Hostname, wenn der Sensor die DHCP-Anfragen sieht.
         </div>`}
         <div class="filters">
-          <input type="search" placeholder="Name, IP, MAC suchen …" value=${q} onChange=${(e) => setQ(e.target.value)} />
+          <input type="search" placeholder="Name, IP, MAC, Hersteller suchen …" value=${q} onChange=${(e) => setQ(e.target.value)} />
           <label><input type="checkbox" checked=${onlyNamed} onChange=${(e) => setOnlyNamed(e.target.checked)} /> nur benannte</label>
           ${list && html`<span class="cat">${list.length} von ${data.devices.length}</span>`}
         </div>
@@ -1739,6 +1756,7 @@ outputs:
               </td>
               <td>
                 ${d.mac ? html`<span class="mono">${d.mac}</span>` : html`<span class="cat">keine MAC bekannt</span>`}
+                ${d.vendor && html`<div class="cat dev-vendor" title="Hersteller laut MAC-Adresse (IEEE/Wireshark)">${d.vendor}</div>`}
                 <div class="dev-badges">
                   ${isRandomMac(d.mac) && html`<span class="badge" title="Lokal verwaltete MAC-Adresse, typisch für die WLAN-Privatsphäre-Funktion von Handys und Laptops. Sie bleibt pro WLAN meist gleich. Steht die Funktion auf „rotierend“, ändert sie sich, und der Name muss neu vergeben werden.">private MAC</span>`}
                   ${d.shared && html`<span class="badge warn" title=${"Diese MAC gehört zu mindestens " + data.shared_limit + " IPv4-Adressen, vermutlich ein Router zwischen Sensor und Geräten. Namen werden deshalb pro IP vergeben."}>geteilte MAC</span>`}
@@ -1771,12 +1789,12 @@ outputs:
     </div>`;
   }
 
-  function StatusPage({ tick }) {
+  function StatusPage({ tick, theme }) {
     const { data: s, error } = useApi("/api/status", [tick]);
     const { data: et } = useApi("/api/event_types?hours=24", [tick]);
     const file = (f) => f && html`<dd>${f.path}<br/>
       <span class="cat">gelesen ${fmtBytes(f.offset)} von ${fmtBytes(f.size)}${f.error ? " · " + T("Fehler: {x}", { x: f.error }) : ""}${f.used === false ? " · nicht verwendet (alert_source=eve)" : ""}</span></dd>`;
-    return html`<div class="grid cols-2">
+    return html`<div><${SensorCard} tick=${tick} theme=${theme} /><div class="grid cols-2">
       <div class="card">
         <h2>Einlesen</h2><div class="sub">Zustand des Hintergrund-Prozesses</div>
         ${error && html`<div class="err">${error}</div>`}
@@ -1797,12 +1815,13 @@ outputs:
         <h2>Event-Typen</h2><div class="sub">eve.json, letzte 24 Std</div>
         <${BarList} rows=${et} label=${(r) => r.name} value=${(r) => r.n} />
       </div>
-    </div>`;
+    </div></div>`;
   }
 
   const KIND_LABEL = { ip: "IP-Liste", domain: "Domain-Liste", rank: "Rangliste", asn: "Netzbetreiber",
-    ja3: "JA3-Liste", ja4: "JA4-Liste", ja4map: "JA4-Zuordnung" };
-  const CAT_LABEL = { malicious: "bösartig", suspicious: "auffällig" };
+    ja3: "JA3-Liste", ja4: "JA4-Liste", ja4map: "JA4-Zuordnung", cert: "Zertifikats-Liste", hash: "Datei-Hashes",
+    nrd: "Neue Domains", oui: "MAC-Hersteller" };
+  const CAT_LABEL = { malicious: "bösartig", suspicious: "auffällig", doh: "DoH-Resolver" };
 
   function LookupCard() {
     const [q, setQ] = useState("");
@@ -1820,7 +1839,7 @@ outputs:
     const d = res && res.domain;
     return html`<div class="card mb">
       <h2>Reputation prüfen</h2>
-      <div class="sub">IP-Adresse, Domain oder JA3/JA4-Fingerprint gegen alle geladenen Feeds und die gesehenen Daten prüfen</div>
+      <div class="sub">IP-Adresse, Domain, JA3/JA4-Fingerprint, Zertifikat (SHA1), Datei-Hash (SHA256) oder MAC-Adresse gegen alle geladenen Feeds und die gesehenen Daten prüfen</div>
       <form class="filters" onSubmit=${run}>
         <input type="text" class="mono lookup-input" placeholder="z. B. 13.107.4.50, windowsupdate.com oder t13d1516h2_8daaf6152771_02713d6af862" value=${q} onInput=${(e) => setQ(e.target.value)} />
         <button class="btn primary" disabled=${busy}>${busy ? "prüfe …" : "Prüfen"}</button>
@@ -1841,6 +1860,24 @@ outputs:
           </div>`
           : html`<div class="cat">Dieser Fingerprint wurde im Netz noch nicht gesehen.</div>`}
       </div>`)}
+      ${res && res.type === "mac" && html`<div class="rep-card">
+        <div class="rep-card-head"><span class="mono">${res.mac}</span> <${CopyButton} text=${res.mac} />
+          ${res.vendor ? html`<span class="rep known">${res.vendor}</span>` : html`<span class="rep unknown">${res.random ? "private MAC" : "Hersteller unbekannt"}</span>`}</div>
+        ${res.random && html`<div class="cat">Lokal verwaltete (zufällige) MAC-Adresse – sie gehört zu keinem Hersteller, typisch für die WLAN-Privatsphäre-Funktion von Handys.</div>`}
+        ${!res.oui_loaded && html`<div class="cat">Die Hersteller-Liste ist noch nicht geladen.</div>`}
+        ${res.hosts.length ? html`<div class="cat" style=${{ marginTop: 6 }}>Im Netz gesehen als: ${res.hosts.map((h) => h.ip).join(", ")}</div>` : html`<div class="cat">Diese MAC wurde im Netz noch nicht gesehen.</div>`}
+      </div>`}
+      ${res && (res.type === "cert" || res.type === "file") && html`<div class="rep-card">
+        <div class="rep-card-head"><span class="badge allowed fp-type">${res.type === "cert" ? "SHA1" : "SHA256"}</span><span class="mono fp">${res.fp || res.hash}</span>
+          ${res.hits.length ? html`<span class="rep malicious">⚠ ${res.hits.map((h) => h.label || h.feed_name).join(", ")}</span>`
+            : html`<span class="rep unknown">${res.feeds_loaded ? "auf keiner Liste" : "keine Liste geladen"}</span>`}</div>
+        ${res.hits.map((h, i) => html`<div key=${i} class="cat">${T("Steht auf {x}", { x: h.feed_name })}${h.label ? ": " + h.label : ""}</div>`)}
+        ${res.type === "cert" && (res.cert ? html`<div class="cat" style=${{ marginTop: 6 }}>${T("Gesehen bei {x}", { x: (res.cert.sni ? res.cert.sni + " (" + res.cert.server + ")" : res.cert.server) })} · ${res.cert.subject || ""} · ${T("zuletzt {x}", { x: fmtDateTime(res.cert.last_seen) })}</div>`
+          : html`<div class="cat">Dieses Zertifikat wurde im Netz noch nicht gesehen.</div>`)}
+        ${res.type === "file" && (res.files.length ? res.files.map((f) => html`<div key=${f.local_ip} class="example"><span class="mono">${f.filename || "–"}</span>
+            <span class="cat">${f.host || f.peer} → ${f.local_ip}</span> <${DevName} ip=${f.local_ip} /> <span class="cat">${fmtDateTime(f.last_seen)}</span></div>`)
+          : html`<div class="cat">Diese Datei wurde im Netz noch nicht gesehen.</div>`)}
+      </div>`}
       ${res && res.type === "domain" && html`<div class="rep-card">
         <div class="rep-card-head"><span class="mono">${d.name}</span>
           ${d.lists.length ? html`<span class="rep malicious">⚠ ${d.lists.map((l) => l.name).join(", ")}</span>`
@@ -1853,7 +1890,7 @@ outputs:
     </div>`;
   }
 
-  function FeedsPage({ tick }) {
+  function FeedsPage({ tick, isAdmin }) {
     const [local, setLocal] = useState(0);
     const { data: s, error } = useApi("/api/intel/status", [tick, local]);
     const [msg, setMsg] = useState(null);
@@ -1872,6 +1909,7 @@ outputs:
     };
     return html`<div>
       <${LookupCard} />
+      ${isAdmin && s && (s.abusech_key || s.feeds.some((f) => f.auth_missing && f.enabled)) && html`<${AuthKeyCard} hasKey=${s.abusech_key} onSaved=${() => setLocal((x) => x + 1)} />`}
       <div class="card">
         <div class="card-head">
           <div>
@@ -1890,12 +1928,12 @@ outputs:
               onChange=${(e) => post("/api/intel/feeds", { id: f.id, enabled: e.target.checked })} /></td>
             <td><div class="sig">${f.homepage ? html`<a href=${f.homepage} target="_blank" rel="noopener noreferrer">${f.name}</a>` : f.name}${f.custom ? html` <span class="badge allowed">eigener</span>` : null}</div>
               <div class="cat">${f.info}</div>
-              ${f.error && html`<div class="check bad">✕ ${f.error}</div>`}</td>
-            <td class="nowrap">${KIND_LABEL[f.kind] || f.kind}${f.category && ["ip", "domain", "ja3", "ja4"].includes(f.kind) ? html`<div class="cat">${CAT_LABEL[f.category] || f.category}</div>` : null}</td>
+              ${f.auth_missing ? html`<div class="check bad">braucht einen abuse.ch-Auth-Key (siehe oben)</div>` : f.error && html`<div class="check bad">✕ ${f.error}</div>`}</td>
+            <td class="nowrap">${KIND_LABEL[f.kind] || f.kind}${f.category && ["ip", "domain", "ja3", "ja4", "cert", "hash", "nrd"].includes(f.kind) ? html`<div class="cat">${CAT_LABEL[f.category] || f.category}</div>` : null}</td>
             <td class="num">${f.entries != null ? fmtNum(f.entries) : "–"}</td>
             <td class="nowrap">${f.updating ? "lädt …" : f.queued ? "in Warteschlange" : f.last_success ? fmtAgo(f.last_success) : "noch nie"}
               <div class="cat">${T("alle {x}", { x: f.interval_h >= 48 ? T("{n} Tage", { n: Math.round(f.interval_h / 24) }) : T("{n} Std", { n: f.interval_h }) })}</div></td>
-            <td><button class="btn" disabled=${!f.enabled || f.updating || f.queued} onClick=${() => post("/api/intel/update", { id: f.id })}>aktualisieren</button></td>
+            <td><button class="btn" disabled=${!f.enabled || f.updating || f.queued || f.auth_missing} onClick=${() => post("/api/intel/update", { id: f.id })}>aktualisieren</button></td>
           </tr>`)}</tbody>
         </table></div>
         <div class="cat" style=${{ marginTop: 12 }}>
@@ -2361,7 +2399,305 @@ outputs:
       <${RulesSettings} />
       ${me.auth_enabled && html`<${UsersCard} me=${me} />`}
       <${HttpsCard} />
+      <${NotifyCard} />
       <${DataCard} restoreReq=${restoreReq} />
+    </div>`;
+  }
+
+  // ------------------------------------------------------------------ Sensor, Zertifikate, Dateien, Beaconing
+
+  function fmtUptime(sec) {
+    if (sec == null) return "–";
+    const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
+    return d ? T("{d} Tage {h} Std", { d, h }) : h ? T("{h} Std {m} Min", { h, m }) : T("{m} Min", { m });
+  }
+  const fmtPct = (v) => (v == null ? "–" : (v < 0.01 && v > 0 ? "< 0,01" : (LANG === "en" ? v.toFixed(2) : v.toFixed(2).replace(".", ","))) + " %");
+  function fmtInterval(sec) {
+    if (sec == null) return "–";
+    if (sec < 120) return Math.round(sec) + " s";
+    if (sec < 7200) return Math.round(sec / 60) + " min";
+    return (LANG === "en" ? (sec / 3600).toFixed(1) : (sec / 3600).toFixed(1).replace(".", ",")) + " h";
+  }
+  const DROP_WARN = 1;
+
+  function SensorCard({ tick, theme }) {
+    const [hours, setHours] = useState(24);
+    const { data: s, error } = useApi(`/api/sensor?hours=${hours}`, [tick]);
+    const config = useMemo(() => {
+      if (!s || !s.has_stats) return null;
+      const labels = s.buckets;
+      const c1 = cssVar("--series-1"), c2 = cssVar("--critical");
+      const opts = baseOptions(false, fmtNum, labels, hours > 24);
+      opts.plugins.tooltip.callbacks.label = (item) => " " + item.dataset.label + ": " + item.dataset.fmt(item.raw);
+      opts.scales.y.ticks.callback = (v) => fmtNum(v);
+      opts.scales.y1 = { position: "right", beginAtZero: true, grid: { display: false }, border: { display: false },
+        ticks: { color: cssVar("--muted"), maxTicksLimit: 5, callback: (v) => v + " %" } };
+      return {
+        type: "bar",
+        data: { labels, datasets: [
+          { type: "line", label: tr("Pakete/s"), data: s.pps, fmt: fmtNum, yAxisID: "y", borderColor: c1, borderWidth: 1.5,
+            backgroundColor: hexAlpha(c1, 0.15), fill: true, pointRadius: 0, tension: 0.25, spanGaps: true },
+          { type: "bar", label: tr("Paketverlust"), data: s.drop_pct, fmt: fmtPct, yAxisID: "y1", backgroundColor: c2, borderRadius: 2 },
+        ] },
+        options: opts,
+      };
+    }, [s, theme]);
+    const bad = (v) => v != null && v >= DROP_WARN;
+    return html`<div class="card mb">
+      <div class="card-head">
+        <div><h2>Sensor</h2><div class="sub">Zustand von Suricata aus den stats-Events in eve.json: verarbeitete und verlorene Pakete, Speicher</div></div>
+        <div class="seg">${[[6, "6 Std"], [24, "24 Std"], [168, "7 Tage"]].map(([hh, l]) => html`<button key=${hh} class=${hours === hh ? "active" : ""} onClick=${() => setHours(hh)}>${l}</button>`)}</div>
+      </div>
+      ${error && html`<div class="err">${error}</div>`}
+      ${!s ? html`<div class="empty">lädt …</div>` : !s.has_stats ? html`<div class="okmsg fp-setup">
+        <b>Noch keine stats-Events in eve.json.</b> ${T("Damit das Dashboard Paketverluste und Speicher von Suricata zeigen kann, in suricata.yaml beim eve-log die Statistik einschalten und Suricata neu starten:")}
+        <pre class="mono">outputs:
+  - eve-log:
+      types:
+        - stats:
+            totals: yes
+            threads: no
+            deltas: no</pre>
+        Das Intervall steht unter <span class="mono">stats: interval</span> (Standard 8 Sekunden).</div>` : html`
+        ${!s.kernel && html`<div class="warnmsg">In diesem Modus (z. B. IPS mit NFQ) zählt der Kernel keine verlorenen Pakete. Es werden nur die von Suricata verarbeiteten Pakete angezeigt.</div>`}
+        ${bad(s.drop_pct_1h) && html`<div class="err">${T("Suricata hat in der letzten Stunde {x} der Pakete verloren. Was dabei passiert, wird nicht geprüft. Mögliche Ursachen: zu wenig CPU, zu kleine Ring-Puffer (ring-size) oder zu viele Regeln.", { x: fmtPct(s.drop_pct_1h) })}</div>`}
+        <dl class="kv">
+          <dt>Letzter Stand</dt><dd>${fmtAgo(s.last.minute)} · ${T("Suricata läuft seit {x}", { x: fmtUptime(s.last.uptime) })}</dd>
+          ${s.kernel && html`<dt>Paketverlust</dt><dd><span class=${bad(s.drop_pct_1h) ? "check bad" : "check ok"}>${fmtPct(s.drop_pct_1h)}</span> ${T("letzte Stunde")} · ${fmtPct(s.drop_pct_total)} ${T("im Zeitraum")}${" "}
+            <span class="cat">(${T("{n} von {t} Paketen", { n: fmtNum((s.drops || 0) + (s.ifdrops || 0)), t: fmtNum(s.pkts) })})</span></dd>`}
+          <dt>TCP-Lücken</dt><dd>${fmtNum(s.gaps)}${" "}<span class="cat">fehlende Datenstücke im Datenstrom (Reassembly-Gaps), entstehen meist durch Paketverlust</span></dd>
+          ${s.memcap ? html`<dt>Speicherlimit</dt><dd class="check bad">${T("{n}× erreicht", { n: fmtNum(s.memcap) })} <span class="cat">(memcap: Verbindungen wurden nicht vollständig verfolgt)</span></dd>` : null}
+          ${s.ips_blocked != null && html`<dt>IPS blockiert</dt><dd>${T("{n} Pakete", { n: fmtNum(s.ips_blocked) })}</dd>`}
+          <dt>Speicher</dt><dd>Flows ${fmtBytes(s.last.flow_memuse)} · TCP ${fmtBytes(s.last.tcp_memuse)}</dd>
+        </dl>
+        ${config && html`<${ChartView} config=${config} height=${200} />`}
+        <${Legend} items=${[{ name: "Pakete/s", color: cssVar("--series-1") }, { name: "Paketverlust in %", color: cssVar("--critical") }]} />`}
+    </div>`;
+  }
+
+  const CERT_VERDICT = { malicious: ["malicious", "⚠ Malware-Liste"], suspicious: ["suspicious", "! auffällig"], info: ["unknown", "Hinweis"] };
+
+  function CertsCard({ hours, tick }) {
+    const { data, error } = useApi(`/api/certs?hours=${hours}`, [tick]);
+    const [all, setAll] = useState(false);
+    const items = data ? data.items.filter((c) => all || c.verdict !== "info") : null;
+    return html`<div class="card mb">
+      <div class="card-head">
+        <div><h2>TLS-Zertifikate</h2>
+          <div class="sub">Zertifikate von Servern im Internet, geprüft gegen die SSLBL-Liste von abuse.ch (Zertifikate von Botnetz-Servern) und auf Auffälligkeiten: selbstsigniert, abgelaufen, ganz neu ausgestellt.</div></div>
+        <div class="seg">
+          <button class=${!all ? "active" : ""} onClick=${() => setAll(false)}>Auffällig${data ? " (" + ((data.counts.malicious || 0) + (data.counts.suspicious || 0)) + ")" : ""}</button>
+          <button class=${all ? "active" : ""} onClick=${() => setAll(true)}>mit Hinweisen${data ? " (" + data.items.length + ")" : ""}</button>
+        </div>
+      </div>
+      ${error && html`<div class="err">${error}</div>`}
+      ${data && !data.feeds_loaded && html`<div class="warnmsg">Die Zertifikats-Liste (abuse.ch SSLBL) ist noch nicht geladen – im Tab „Threat-Feeds“ aktualisieren.</div>`}
+      ${!data ? html`<div class="empty">lädt …</div>` : !data.any_data ? html`<div class="okmsg fp-setup">
+          <b>Noch keine Zertifikate in eve.json gefunden.</b> ${T("Das Dashboard braucht im tls-Event die Felder fingerprint, subject, issuerdn, notbefore und notafter. Am einfachsten in suricata.yaml bei „- tls:“ „extended: yes“ setzen (oder die Felder unter „custom“ ergänzen).")}</div>`
+        : !items.length ? html`<div class="empty">${T("Keine auffälligen Zertifikate unter {n} gesehenen.", { n: fmtNum(data.total) })}</div>` : html`
+        <div class="table-wrap"><table>
+          <thead><tr><th>Server</th><th>Zertifikat</th><th>Bewertung</th><th>Gerät</th><th>Gültig</th><th>Zuletzt</th></tr></thead>
+          <tbody>${items.map((c) => { const v = CERT_VERDICT[c.verdict]; return html`<tr key=${c.fp}>
+            <td><div class="mono">${c.sni || c.server}</div>${c.sni && html`<div class="cat mono">${c.server}</div>`}</td>
+            <td><div class="cert-subj" title=${T("Aussteller: {x}", { x: c.issuer || "–" })}>${c.subject || "–"}</div>
+              <div class="cat"><span class="mono">${c.fp.slice(0, 16)}…</span><${CopyButton} text=${c.fp} title="SHA1-Fingerabdruck kopieren" /></div></td>
+            <td><span class=${"rep " + v[0]}>${c.hits.length ? "⚠ " + (c.hits[0].label || c.hits[0].feed_name) : v[1]}</span>
+              ${c.issues.map((i) => html`<div key=${i.text} class="cat">${i.text}</div>`)}</td>
+            <td>${c.client ? html`<span class="mono">${c.client}</span> <${DevName} ip=${c.client} />` : "–"}</td>
+            <td class="nowrap cat">${c.not_before ? fmtDateTime(c.not_before).slice(0, 10) : "?"} – ${c.not_after ? fmtDateTime(c.not_after).slice(0, 10) : "?"}</td>
+            <td class="nowrap" title=${fmtDateTime(c.last_seen)}>${fmtAgo(c.last_seen)}<div class="cat">${T("{n} Verbindungen", { n: fmtNum(c.count) })}</div></td>
+          </tr>`; })}</tbody>
+        </table></div>`}
+      ${data && data.any_data ? html`<div class="cat" style=${{ marginTop: 10 }}>${T("{n} Zertifikate im Zeitraum.", { n: fmtNum(data.total) })} Selbstsignierte Zertifikate sind bei Routern, NAS und Kameras normal, bei Servern im Internet ungewöhnlich. „Hinweis“ = in den letzten 3 Tagen ausgestellt (bei Let's Encrypt häufig).</div>` : null}
+    </div>`;
+  }
+
+  function FilesCard({ hours, tick }) {
+    const { data, error } = useApi(`/api/files?hours=${hours}`, [tick]);
+    return html`<div class="card mb">
+      <h2>Übertragene Dateien</h2>
+      <div class="sub">Dateien, die Suricata in unverschlüsselten Verbindungen (HTTP, SMB, FTP, SMTP …) gesehen hat. Ihre Hashes werden mit MalwareBazaar (abuse.ch) verglichen.</div>
+      ${error && html`<div class="err">${error}</div>`}
+      ${data && !data.feeds_loaded && html`<div class="warnmsg">Keine Hash-Liste geladen. MalwareBazaar braucht einen kostenlosen abuse.ch-Auth-Key – im Tab „Threat-Feeds“ eintragen.</div>`}
+      ${!data ? html`<div class="empty">lädt …</div>` : !data.any_data ? html`<div class="okmsg fp-setup">
+          ${data.fileinfo_events ? html`<b>Es gibt fileinfo-Events, aber ohne Hash.</b>` : html`<b>Noch keine fileinfo-Events in eve.json.</b>`}
+          Damit Suricata Hashes übertragener Dateien berechnet, in <span class="mono">suricata.yaml</span> beim <span class="mono">eve-log</span> eintragen und Suricata neu starten:
+          <pre class="mono">outputs:
+  - eve-log:
+      types:
+        - files:
+            force-magic: yes
+            force-hash: [md5, sha256]</pre>
+          Verschlüsselte Downloads (HTTPS) sind für Suricata nicht sichtbar.</div>`
+        : !data.items.length ? html`<div class="empty">Im Zeitraum keine Dateien mit Hash gesehen.</div>` : html`
+        <div class="table-wrap"><table>
+          <thead><tr><th>Datei</th><th>Bewertung</th><th>Von</th><th>Gerät</th><th>Zuletzt</th></tr></thead>
+          <tbody>${data.items.map((f) => html`<tr key=${f.hash + f.local_ip}>
+            <td><div class="mono fp-server" title=${f.filename || ""}>${f.filename || "–"}</div>
+              <div class="cat">${[f.magic && f.magic.slice(0, 60), f.size != null ? fmtBytes(f.size) : null, f.proto].filter(Boolean).join(" · ")}</div>
+              <div class="cat"><span class="mono">${f.hash.slice(0, 16)}…</span><${CopyButton} text=${f.hash} title="Hash kopieren" /></div></td>
+            <td>${f.hits.length ? html`<span class="rep malicious">⚠ ${f.hits[0].label || f.hits[0].feed_name}</span>` : html`<span class="cat">nicht gelistet</span>`}</td>
+            <td><div class="mono">${f.host || f.peer}</div>${f.host && html`<div class="cat mono">${f.peer}</div>`}</td>
+            <td><span class="mono">${f.local_ip}</span> <${DevName} ip=${f.local_ip} /></td>
+            <td class="nowrap" title=${fmtDateTime(f.last_seen)}>${fmtAgo(f.last_seen)}${f.count > 1 ? html`<div class="cat">${f.count}×</div>` : null}</td>
+          </tr>`)}</tbody>
+        </table></div>`}
+      ${data && data.any_data ? html`<div class="cat" style=${{ marginTop: 10 }}>${T("{n} Dateien im Zeitraum, {h} auf einer Malware-Liste.", { n: fmtNum(data.total), h: fmtNum(data.hits) })} MalwareBazaar enthält die Hashes der letzten 48 Stunden.</div>` : null}
+    </div>`;
+  }
+
+  function BeaconsCard({ tick }) {
+    const { data, error } = useApi("/api/beacons?hours=24", [tick]);
+    return html`<div class="card mb">
+      <h2>Regelmäßige Verbindungen (Beaconing)</h2>
+      <div class="sub">Geräte, die eine Gegenstelle im Internet in sehr gleichmäßigen Abständen kontaktieren, letzte 24 Std. Malware meldet sich so bei ihrem Command-and-Control-Server.
+        Viele Geräte machen das aber auch harmlos (Updates, Cloud-Dienste). Gewarnt wird nur bei Gegenstellen, die kein bekannter oder verbreiteter Dienst sind.</div>
+      ${error && html`<div class="err">${error}</div>`}
+      ${!data ? html`<div class="empty">lädt …</div>` : !data.items.length ? html`<div class="empty">Keine regelmäßigen Verbindungen erkannt. Nötig sind mindestens 10 Verbindungen über mindestens eine Stunde.</div>` : html`
+        <div class="table-wrap"><table>
+          <thead><tr><th>Gerät</th><th>Gegenstelle</th><th>Abstand</th><th class="num">Verbindungen</th><th>Zeitraum</th></tr></thead>
+          <tbody>${data.items.map((b) => html`<tr key=${b.dev + b.peer + b.port} class=${b.rep && ["known", "popular"].includes(b.rep.verdict) ? "harmless" : ""}>
+            <td><${DevLabel} device=${b.device} dev=${b.dev} /></td>
+            <td><span class="mono">${b.peer}</span> <span class="cat">${b.port}</span> <${RepBadge} r=${b.rep} withName />
+              ${b.rep && b.rep.asn && html`<div class="cat">${b.rep.asn}</div>`}</td>
+            <td class="nowrap">${T("alle {x}", { x: fmtInterval(b.interval) })} <span class="cat">± ${LANG === "en" ? b.jitter : String(b.jitter).replace(".", ",")} s</span>
+              <div class="cat">${T("{p} % regelmäßig", { p: Math.round(b.regular * 100) })}</div></td>
+            <td class="num">${fmtNum(b.n)}</td>
+            <td class="nowrap cat">${fmtTime(b.first_seen, true)} – ${fmtTime(b.last_seen, true)}</td>
+          </tr>`)}</tbody>
+        </table></div>`}
+    </div>`;
+  }
+
+  // ------------------------------------------------------------------ Bericht
+
+  function ReportPage({ tick, isAdmin }) {
+    const [days, setDays] = useState(7);
+    const { data: r, error } = useApi(`/api/report?days=${days}`, [tick]);
+    const [msg, setMsg] = useState(null);
+    const sendNow = async () => {
+      try { await postJson("/api/notify/report", { days }); setMsg({ text: "Bericht verschickt." }); }
+      catch (e) { setMsg({ err: true, text: e.message }); }
+    };
+    const t = r && r.totals;
+    const sevCount = (k) => (r && r.anomaly_counts[k]) || 0;
+    const devName = (x) => (x.device_info && x.device_info.name) || x.device || x.dev;
+    const Section = ({ title, sub, items, empty, children }) => html`<div class="card mb">
+      <h2>${title} ${items ? html`<span class="cat">${items.length}</span>` : null}</h2>${sub && html`<div class="sub">${sub}</div>`}
+      ${items && !items.length ? html`<div class="empty">${empty || "Keine."}</div>` : children}</div>`;
+    return html`<div>
+      <div class="card mb">
+        <div class="card-head">
+          <div><h2>Bericht</h2>
+            <div class="sub">${r ? T("Zusammenfassung vom {a} bis {b}", { a: fmtDateTime(r.from).slice(0, 10), b: fmtDateTime(r.to).slice(0, 10) }) : ""}. Als Wochenbericht lässt er sich montags automatisch verschicken (Einstellungen → Benachrichtigungen).</div></div>
+          <div class="seg">${[[7, "7 Tage"], [30, "30 Tage"]].map(([d, l]) => html`<button key=${d} class=${days === d ? "active" : ""} onClick=${() => setDays(d)}>${l}</button>`)}</div>
+          ${isAdmin && html`<button class="btn" onClick=${sendNow}>Jetzt verschicken</button>`}
+        </div>
+        ${error && html`<div class="err">${error}</div>`}
+        ${msg && html`<div class=${msg.err ? "err" : "okmsg"}>${msg.text}</div>`}
+        ${!r ? html`<div class="empty">lädt …</div>` : html`<div class="grid kpis">
+          <div class="card kpi"><div class="label">Verbindungen</div><div class="value">${fmtNum(t.flows)}</div><div class="hint">${fmtBytes(t.bytes)}</div></div>
+          <div class=${"card kpi alert" + (!t.alerts_open ? " zero" : "")}><div class="label">Offene Alerts</div><div class="value">${fmtNum(t.alerts_open)}</div>
+            <div class="hint">${T("{n} harmlos, {b} blockiert", { n: fmtNum(t.alerts_harmless), b: fmtNum(t.alerts_blocked) })}</div></div>
+          <div class=${"card kpi" + (t.rep_bad ? " rep-bad" : "")}><div class="label">Blocklisten-Treffer</div><div class="value">${fmtNum(t.rep_bad)}</div><div class="hint">offene Alerts</div></div>
+          <div class="card kpi"><div class="label">Anomalien</div><div class="value">${fmtNum(r.anomalies.length)}</div>
+            <div class="hint">${T("{h} hoch, {m} mittel", { h: sevCount("high"), m: sevCount("medium") })}</div></div>
+          <div class="card kpi"><div class="label">Neue Geräte</div><div class="value">${fmtNum(r.new_devices.length)}</div><div class="hint">${T("{n} neue Signaturen", { n: r.new_signatures.length })}</div></div>
+          <div class="card kpi"><div class="label">Paketverlust</div><div class="value">${fmtPct(r.sensor.drop_pct)}</div><div class="hint">Sensor</div></div>
+        </div>`}
+      </div>
+      ${r && html`
+        ${r.feed_errors.length ? html`<div class="warnmsg mb">Feeds mit Fehler: ${r.feed_errors.map((f) => f.name + " (" + f.error + ")").join(", ")}</div>` : null}
+        <div class="grid cols-2 mb report-grid">
+          <${Section} title="Neue Geräte" items=${r.new_devices} empty="Keine neuen Geräte.">
+            ${r.new_devices.map((d) => html`<div key=${d.kind + d.key} class="example"><b>${d.name || d.ip || d.mac}</b>
+              <span class="cat mono">${[d.name ? d.ip : null, d.mac].filter(Boolean).join(" · ")}</span>${d.vendor && html`<span class="cat">${d.vendor}</span>`}
+              <span class="cat">${T("zuerst {x}", { x: fmtDateTime(d.first_seen) })}</span></div>`)}<//>
+          <${Section} title="Neue Signaturen" sub="erstmals gesehen, nicht als harmlos markiert" items=${r.new_signatures} empty="Keine neuen Signaturen.">
+            ${r.new_signatures.map((s) => html`<div key=${s.sid} class="example"><${Severity} s=${s.severity} /> ${s.signature} <span class="cat">${fmtNum(s.count)}×</span></div>`)}<//>
+          <${Section} title="Häufigste offene Signaturen" items=${r.top_signatures}>
+            ${r.top_signatures.map((s) => html`<div key=${s.sid} class="example"><${Severity} s=${s.severity} /> ${s.signature} <span class="cat">${fmtNum(s.count)}×</span></div>`)}<//>
+          <${Section} title="Anomalien" items=${r.anomalies} empty="Keine Anomalien.">
+            ${r.anomalies.slice(0, 20).map((a) => html`<div key=${a.id} class="anomaly-line"><${SevBadge} s=${a.severity} /> <b>${a.title}</b>${" "}
+              <span class="cat">${devName(a)} · ${fmtDateTime(a.ts)}${a.status !== "open" ? " · erledigt" : ""}</span></div>`)}
+            ${r.anomalies.length > 20 ? html`<div class="cat">${T("+{n} weitere", { n: r.anomalies.length - 20 })}</div>` : null}<//>
+          <${Section} title="DNS am lokalen Resolver vorbei" sub="Geräte, die DoH, DoT oder DNS-Server im Internet nutzen" items=${r.dns_bypass} empty="Kein Gerät umgeht den lokalen DNS.">
+            ${r.dns_bypass.map((x) => html`<div key=${x.dev + x.item} class="example"><b>${devName(x)}</b> <span class="mono">${x.item}</span>
+              <span class="cat">${T("{n} Verbindungen", { n: fmtNum(x.count) })} · ${T("zuerst {x}", { x: fmtDateTime(x.first_seen) })}</span></div>`)}<//>
+          <${Section} title="Regelmäßige Verbindungen" sub="zu Gegenstellen, die kein bekannter Dienst sind" items=${r.beacons} empty="Keine auffälligen regelmäßigen Verbindungen.">
+            ${r.beacons.slice(0, 15).map((b) => html`<div key=${b.dev + b.peer + b.port} class="example"><b>${devName(b)}</b> → <span class="mono">${b.name || b.peer}</span>
+              <span class="cat">${b.port} · ${T("alle {x}", { x: fmtInterval(b.interval) })} · ${fmtNum(b.n)}×</span></div>`)}<//>
+        </div>
+        <${Section} title="Datenvolumen pro Gerät" items=${r.volume}>
+          <${BarList} rows=${r.volume} label=${(v) => devName(v)} value=${(v) => v.bytes_out + v.bytes_in} fmt=${fmtBytes}
+            display=${(v) => html`<span class="cat"> ${fmtBytes(v.bytes_out)} ↑ / ${fmtBytes(v.bytes_in)} ↓</span>`} /><//>`}
+    </div>`;
+  }
+
+  // ------------------------------------------------------------------ Benachrichtigungen / abuse.ch-Key
+
+  const ALERT_NOTIFY = [["off", "nicht melden"], ["malicious", "nur Blocklisten-Treffer"], ["suspicious", "Blockliste und auffällige Gegenstellen"]];
+  const SEV_NOTIFY = [["high", "nur hoch"], ["medium", "ab mittel"], ["low", "alle"]];
+
+  function NotifyCard() {
+    const [form, setForm] = useState(null);
+    const [st, setSt] = useState(null);
+    const [msg, setMsg] = useState(null);
+    const [busy, setBusy] = useState(false);
+    useEffect(() => { api("/api/notify").then((s) => { setSt(s); setForm(s); }).catch((e) => setMsg({ err: true, text: e.message })); }, []);
+    if (!form) return html`<div class="card settings">${msg ? html`<div class="err">${msg.text}</div>` : html`<div class="empty">lädt …</div>`}</div>`;
+    const run = async (fn, ok) => {
+      setBusy(true); setMsg(null);
+      try { await fn(); setMsg({ text: ok }); } catch (e) { setMsg({ err: true, text: e.message }); }
+      setBusy(false);
+    };
+    const save = () => run(async () => { const s = await postJson("/api/notify", form); setSt(s); setForm(s); }, T("Gespeichert."));
+    const changed = ["notify_url", "alert_notify", "anomaly_notify_min_severity", "report_weekly"].some((k) => form[k] !== st[k]);
+    return html`<div class="card settings">
+      <h2>Benachrichtigungen</h2>
+      <div class="sub">Meldungen aufs Handy, z. B. mit der App <a href="https://ntfy.sh" target="_blank" rel="noopener noreferrer">ntfy</a>: ein langes, geheimes Thema ausdenken, als URL eintragen und in der App abonnieren. Jeder Webhook, der Text per HTTP-POST annimmt, geht auch.</div>
+      <div class="field"><label>URL</label>
+        <input type="text" class="mono" value=${form.notify_url} placeholder="https://ntfy.sh/ein-langes-geheimes-thema" onInput=${(e) => setForm({ ...form, notify_url: e.target.value })} />
+        <div class="cat">Bei ntfy.sh wirkt der Name des Themas wie ein Passwort: Wer ihn kennt, liest mit.${st.legacy ? " " + T("Bisher aus anomaly_notify_url in config.json übernommen.") : ""}</div></div>
+      <div class="inline-form">
+        <div class="field"><label>Alerts sofort melden</label>
+          <select value=${form.alert_notify} onChange=${(e) => setForm({ ...form, alert_notify: e.target.value })}>${ALERT_NOTIFY.map(([v, l]) => html`<option key=${v} value=${v}>${tr(l)}</option>`)}</select></div>
+        <div class="field"><label>Anomalien melden</label>
+          <select value=${form.anomaly_notify_min_severity} onChange=${(e) => setForm({ ...form, anomaly_notify_min_severity: e.target.value })}>${SEV_NOTIFY.map(([v, l]) => html`<option key=${v} value=${v}>${tr(l)}</option>`)}</select></div>
+      </div>
+      <div class="field"><label class="switch"><input type="checkbox" checked=${form.report_weekly} onChange=${(e) => setForm({ ...form, report_weekly: e.target.checked })} /><span class="slider"></span>
+        Wochenbericht montags ab 8 Uhr verschicken</label></div>
+      <div class="cat">Alerts werden gemeldet, sobald sie eingelesen sind (gleiche Signatur und IPs höchstens alle 6 Std). Als harmlos markierte Signaturen nie.
+        ${st.last_sent ? " " + T("Zuletzt gemeldet {x}.", { x: fmtAgo(st.last_sent) }) : ""}</div>
+      ${st.last_error && html`<div class="check bad">${T("Letzter Fehler: {x}", { x: st.last_error })}</div>`}
+      ${msg && html`<div class=${msg.err ? "err" : "okmsg"} style=${{ marginTop: 10 }}>${msg.text}</div>`}
+      <div class="actions">
+        <button class="btn" disabled=${busy || !form.notify_url} onClick=${() => run(() => postJson("/api/notify/test", { notify_url: form.notify_url }), T("Testnachricht verschickt."))}>Testnachricht senden</button>
+        <button class="btn" disabled=${busy || !st.notify_url} onClick=${() => run(() => postJson("/api/notify/report", { days: 7 }), T("Bericht verschickt."))}>Bericht jetzt senden</button>
+        <button class="btn primary" disabled=${busy || !changed} onClick=${save}>Speichern</button>
+      </div>
+    </div>`;
+  }
+
+  function AuthKeyCard({ hasKey, onSaved }) {
+    const [key, setKey] = useState("");
+    const [msg, setMsg] = useState(null);
+    const save = async (e, remove) => {
+      e && e.preventDefault();
+      try { await postJson("/api/intel/authkey", { key: remove ? "" : key.trim() }); setKey(""); setMsg({ text: remove ? T("Auth-Key entfernt.") : T("Gespeichert. Die Feeds werden jetzt geladen.") }); onSaved(); }
+      catch (x) { setMsg({ err: true, text: x.message }); }
+    };
+    return html`<div class="card mb">
+      <h2>abuse.ch-Auth-Key</h2>
+      <div class="sub">URLhaus und MalwareBazaar gibt es seit Oktober 2026 nur noch mit einem kostenlosen Auth-Key.
+        Anmelden unter <a href="https://auth.abuse.ch/" target="_blank" rel="noopener noreferrer">auth.abuse.ch</a>, Key erzeugen und hier eintragen.</div>
+      <form class="filters" onSubmit=${save}>
+        <input type="password" class="mono lookup-input" autocomplete="off" placeholder=${hasKey ? "Key ist gespeichert – neuen eintragen zum Ersetzen" : "Auth-Key"} value=${key} onInput=${(e) => setKey(e.target.value)} />
+        <button class="btn primary" disabled=${!key.trim()}>Speichern</button>
+        ${hasKey && html`<button type="button" class="btn" onClick=${() => confirm(T("Auth-Key entfernen?")) && save(null, true)}>Entfernen</button>`}
+      </form>
+      ${hasKey ? html`<div class="check ok">✓ Auth-Key gespeichert</div>` : null}
+      ${msg && html`<div class=${msg.err ? "err" : "okmsg"}>${msg.text}</div>`}
     </div>`;
   }
 
@@ -2807,6 +3143,7 @@ outputs:
         <div class="cat">${kindLabel}</div>
         <h2 class="live-title">${nodeTitle(node)}</h2>
         <div class="mono cat">${[nodeTitle(node) !== node.id ? node.id : null, node.mac].filter(Boolean).join(" · ")}</div>
+        ${node.vendor && html`<div class="cat">${node.vendor}</div>`}
       </div><button class="icon-btn" title="schließen" onClick=${onClose}>✕</button></div>
       ${dev && (() => {
         const byMac = node.mac && !node.shared;
@@ -3011,6 +3348,7 @@ outputs:
       ["devices", "Geräte"],
       ["fingerprints", "Fingerprints", summary && summary.fp_hits],
       ["anomalies", "Anomalien", summary && summary.anomalies_open],
+      ["report", "Bericht"],
       ["feeds", "Threat-Feeds"],
       ["status", "Status"],
       isAdmin && ["settings", "Einstellungen"],
@@ -3057,6 +3395,10 @@ outputs:
             .map(([k, one, many]) => { const n = status.restore_hint.counts[k]; return n + " " + tr(n === 1 ? one : many); }).join(", ")}.
           <button class="btn primary" style=${{ marginLeft: 10 }} onClick=${() => { setRestoreReq(status.restore_hint.name); setTab("settings"); }}>Wiederherstellen …</button>
         </div>`}
+        ${summary && summary.sensor_drop_1h >= DROP_WARN && tab !== "status" && html`<div class="warnmsg">
+          ${T("Suricata hat in der letzten Stunde {x} der Pakete verloren – was dabei passiert, sieht niemand.", { x: fmtPct(summary.sensor_drop_1h) })}
+          <button class="btn" style=${{ marginLeft: 10 }} onClick=${() => setTab("status")}>Sensor ansehen</button>
+        </div>`}
         ${!me.auth_enabled && html`<div class="err">Die Anmeldung ist abgeschaltet (<span class="mono">"auth": false</span> in config.json) – jeder im Netz hat vollen Zugriff.</div>`}
         ${tab === "overview" && html`<${Overview} hours=${hours} tick=${tick} theme=${theme} refresh=${refresh} goAlerts=${goAlerts} />`}
         ${tab === "alerts" && html`<${AlertsPage} hours=${hours} tick=${tick} refresh=${refresh} filter=${filter} setFilter=${setFilter} />`}
@@ -3065,8 +3407,9 @@ outputs:
         ${tab === "devices" && html`<${DevicesPage} tick=${tick} goAlerts=${goAlerts} />`}
         ${tab === "anomalies" && html`<${AnomaliesPage} tick=${tick} refresh=${refresh} isAdmin=${isAdmin} />`}
         ${tab === "fingerprints" && html`<${FingerprintsPage} hours=${hours} tick=${tick} refresh=${refresh} isAdmin=${isAdmin} />`}
-        ${tab === "feeds" && html`<${FeedsPage} tick=${tick} />`}
-        ${tab === "status" && html`<${StatusPage} tick=${tick} />`}
+        ${tab === "report" && html`<${ReportPage} tick=${tick} isAdmin=${isAdmin} />`}
+        ${tab === "feeds" && html`<${FeedsPage} tick=${tick} isAdmin=${isAdmin} />`}
+        ${tab === "status" && html`<${StatusPage} tick=${tick} theme=${theme} />`}
         ${tab === "settings" && isAdmin && html`<${SettingsPage} refresh=${refresh} me=${me} restoreReq=${restoreReq} />`}
       </main>
       <footer>Inoffizielles Dashboard, kein Bestandteil des Suricata-Projekts und nicht mit der OISF verbunden.
