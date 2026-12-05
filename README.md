@@ -17,7 +17,7 @@ A lightweight web dashboard for Suricata (IPS/IDS) on a Raspberry Pi, similar in
 </tr>
 <tr>
 <td><a href="docs/screenshots/block-rule.png"><img src="docs/screenshots/block-rule.png" alt="Create blocking rule"></a><br><sub>Creating a blocking rule from an alert</sub></td>
-<td><a href="docs/screenshots/devices.png"><img src="docs/screenshots/devices.png" alt="Devices"></a><br><sub>Own names for local devices</sub></td>
+<td><a href="docs/screenshots/devices.png"><img src="docs/screenshots/devices.png" alt="Devices"></a><br><sub>Own names and MAC vendors for local devices</sub></td>
 </tr>
 </table>
 
