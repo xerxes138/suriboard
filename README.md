@@ -71,6 +71,7 @@ A lightweight web dashboard for Suricata (IPS/IDS) on a Raspberry Pi, similar in
   - Priority: name of the MAC > name of the IP > DHCP host name > reverse DNS.
   - The **vendor** of a device is derived from its MAC address (Wireshark's `manuf` list, refreshed monthly), e.g. „Espressif“ for many IoT plugs or „Raspberry Pi Trading“. Random (locally administered) MAC addresses, as used by phones for Wi-Fi privacy, have no vendor and are shown as such in the lookup.
   - Devices can also be added by hand via MAC or IP before they first appear.
+- **Agents (osquery):** on Linux, Windows and macOS computers, [osquery](https://osquery.io/) can report the open connections together with the program behind them. The alert details then show which process opened the connection (name, path, command line, SHA256 of the program, checked against MalwareBazaar). See [osquery agents](#osquery-agents).
 - **Anomalies („Anomalien“):** the dashboard learns the normal behaviour of every local device and warns about significant deviations, e.g. data exfiltration, scans, new destination countries or services. See [Anomaly detection](#anomaly-detection).
 - **Fingerprints:** all TLS/QUIC fingerprints seen (JA3, JA3S, JA4, JA4S), checked against public lists. See [TLS fingerprints](#tls-fingerprints-ja3--ja4). Below them:
   - **TLS certificates („TLS-Zertifikate“):** server certificates checked against the abuse.ch SSLBL list and for anomalies: self-signed, expired, not yet valid, or issued within the last 3 days. See [Certificates, files and sensor](#certificates-files-and-sensor).
@@ -224,6 +225,29 @@ Because the certificate is self-signed, the browser warns on the first visit ("c
 If HTTPS cannot be set up at start (certificate missing or broken), the dashboard keeps running unencrypted on `listen_port` for safety. The reason is shown in the log and in the settings, so you do not lock yourself out.
 
 To use ports 443/80 instead of 8443/8080: `"https_port": 443, "listen_port": 80`. This works when the service runs as root (the default in the provided unit).
+
+## osquery agents
+
+Suricata sees every connection, but not which program on a device opened it. [osquery](https://osquery.io/) (Linux, Windows, macOS) can answer that. The dashboard speaks osquery's TLS protocol itself, so no further server is needed:
+
+- osquery enrolls with a shared **enroll secret**, fetches its configuration from the dashboard and sends its results back.
+- Every agent runs these queries: open sockets with process (every 10 s), SHA256 of running programs, network addresses, listening ports and system info.
+- The endpoints (`/osquery/enroll`, `/osquery/config`, `/osquery/log`) run on a **separate HTTPS port** (default 8444) that knows nothing else. Distributed (ad-hoc) queries are not offered, so the dashboard cannot run anything on the devices.
+- The port uses the certificate from `https_cert`/`https_key` (created self-signed if missing), even if the dashboard itself runs on plain HTTP.
+
+**Setup:** in the **Agents** tab, turn on „osquery-Agents annehmen“ (accept osquery agents) and save. The dashboard restarts. Then the tab shows the steps for Linux, Windows and macOS:
+
+1. Install osquery ([osquery.io/downloads](https://osquery.io/downloads)).
+2. Save the dashboard certificate as `dashboard.pem` and the enroll secret as `enroll_secret` in the osquery directory (`/etc/osquery/`, `C:\Program Files\osquery\` or `/var/osquery/`).
+3. Save the generated `osquery.flags` there. Enter the address the agents use to reach the Pi first: osquery checks it against the certificate.
+4. Start the service (`sudo systemctl enable --now osqueryd`, `Restart-Service osqueryd` or `sudo osqueryctl start`).
+
+**What you get:**
+
+- The **alert details** show „Prozess auf dem Gerät“ (process on the device). The match uses IPs and ports of the alert. If only the same destination from the same device was seen a few minutes before or after, the process is marked as „wahrscheinlich“ (probable).
+- The **Agents** tab lists the agents with system, addresses and last contact. For each agent it shows the connections per program with reputation, and the listening ports.
+
+**Limits:** connections shorter than the 10 s query interval can be missing. osquery has to run as root/administrator (as the installed service does), otherwise it only sees its own processes. Phones and other devices without osquery are covered by the network data only. Connections are kept for `osquery_retention_days` (default 7).
 
 ## Anomaly detection
 
@@ -435,6 +459,9 @@ The shipped configuration is called `config.example.json`, so copying the progra
 | `local_rules` | `/etc/suricata/rules/local.rules` | Your own rules file the dashboard writes to (also in the settings) |
 | `suricata_yaml` | `/etc/suricata/suricata.yaml` | Read to check `rule-files` (also in the settings) |
 | `rules_reload` | `suricatasc` | `suricatasc`, `usr2` or `none` (also in the settings) |
+| `osquery` | `false` | Accept osquery agents (also in the Agents tab) |
+| `osquery_port` | `8444` | HTTPS port for the osquery endpoints |
+| `osquery_retention_days` | `7` | How long agent connections are kept |
 | `custom_feeds` | `[]` | Your own lists, e.g. `[{"id": "mine", "name": "My list", "url": "https://…/ips.txt", "kind": "ip", "category": "malicious", "interval_h": 12}]`. `kind` is `ip` (IP/CIDR per line), `domain`, `ja3` or `ja4` (hash per line, optionally `,label`), `cert` (SHA1 per line) or `hash` (SHA256/MD5 per line); `category` is `malicious` or `suspicious`. |
 
 The database is `data/suricata.db`. It also contains your harmless marks, device names and users. For backups, the export (see above) is better suited than a copy of the database.
@@ -481,6 +508,7 @@ backend/notify.py           notifications (ntfy/webhook): alerts, weekly report
 backend/ctxflags.py         harmless marks with context (signature only for certain peers)
 backend/rdns.py             names of local devices via reverse DNS
 backend/rules.py            own blocking rules: build, read/write local.rules, check suricata.yaml, reload
+backend/osq.py              osquery TLS endpoints (enroll, config, log), agent data, matching with alerts
 frontend/index.html         entry point
 frontend/login.html         login page
 frontend/app.js             React app (German source texts)
@@ -488,7 +516,7 @@ frontend/i18n-en.js         English translations, keyed by the German text
 frontend/style.css          styles (light/dark)
 frontend/vendor/            React 18.3.1, htm 3.1.1, Chart.js 4.4.1
 config.example.json         template for config.json (optional)
-data/                       database, settings.json, backups (data/backups/), feeds (data/feeds/), certificate (data/tls/)
+data/                       database, settings.json, backups (data/backups/), feeds (data/feeds/), certificate (data/tls/), enroll secret (data/osquery/)
 start.sh                    start script
 users.sh                    manage users on the command line
 userdata.sh                 export/import user data, database backup/restore
@@ -517,6 +545,7 @@ All calls except `POST /api/login` need the session cookie (otherwise `401`). Mo
 `GET /api/sensor?hours=24` · `GET /api/certs?hours=24` · `GET /api/files?hours=24` · `GET /api/beacons?hours=24` · `GET /api/report?days=7`
 `GET /api/notify` · `POST /api/notify {"notify_url":"…","alert_notify":"off|malicious|suspicious","anomaly_notify_min_severity":"medium","report_weekly":true}` · `POST /api/notify/test {"notify_url":"…"}` · `POST /api/notify/report {"days":7}` · `POST /api/intel/authkey {"key":"…"}` (empty key removes it)
 `GET /api/https` · `POST /api/https {"enabled":true,"https_port":8443,"http_redirect":true,"regenerate":false}` (restarts the service)
+`GET /api/agents` · `GET /api/agents/conns?node=<id>&hours=1` · `GET /api/agents/setup?host=<address>` (secret, certificate, flags) · `POST /api/agents {"enabled":true,"port":8444,"retention_days":7}` (restarts the service when enabled/port change) · `POST /api/agents/secret {"regenerate":true}` · `POST /api/agents/delete {"node":<id>}`
 
 `GET /api/summary|traffic|protocols|top|alerts|alerts/timeline|signatures|flags|status|event_types?hours=24`
 `GET /api/alert_context?id=<alert-id>&before=60&after=300` · `GET /api/settings` · `GET /api/settings/check?path=…` · `GET /api/settings/find` · `POST /api/settings {"eve_json":"…","fast_log":"…","alert_source":"fastlog"}`

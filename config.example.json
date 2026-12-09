@@ -18,5 +18,8 @@
   "alert_notify": "malicious",
   "anomaly_notify_min_severity": "medium",
   "report_weekly": false,
-  "abusech_auth_key": ""
+  "abusech_auth_key": "",
+  "osquery": false,
+  "osquery_port": 8444,
+  "osquery_retention_days": 7
 }

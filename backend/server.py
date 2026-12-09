@@ -46,8 +46,9 @@ import notify
 import rules as rulesmod
 import ctxflags
 import rdns
+import osq
 
-VERSION = "1.15.0"
+VERSION = "1.16.0"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.dirname(BASE_DIR)
@@ -111,6 +112,11 @@ DEFAULT_CONFIG = {
     "local_rules": "/etc/suricata/rules/local.rules",
     "suricata_yaml": "/etc/suricata/suricata.yaml",
     "rules_reload": "suricatasc",
+    # osquery-Agents: eigener HTTPS-Port fuer das TLS-Protokoll von osquery (nutzt das Zertifikat
+    # von https_cert/https_key, das bei Bedarf selbstsigniert erzeugt wird)
+    "osquery": False,
+    "osquery_port": 8444,
+    "osquery_retention_days": 7,
 }
 
 log = logging.getLogger("suricata-dashboard")
@@ -1217,6 +1223,7 @@ class Api:
         self.rule_index = rulesmod.RuleIndex()
         self.rules_file = rulesmod.RulesFile(os.path.dirname(cfg["db_path"]))
         self.reloader = rulesmod.Reloader()
+        self.osq = None       # osq.Osquery, von main gesetzt
         self.ctx = ctxflags.Evaluator(lambda c, ips: self.assess_ips(c, ips, keep_names=100))
 
     @contextlib.contextmanager
@@ -1753,6 +1760,10 @@ class Api:
                     fps.append((t, fp))
         with self.db() as c:
             notes = self._fp_notes(c)
+            if self.osq:
+                result["agent"] = self.osq.match_alert(c, a)
+                for m in result["agent"]["matches"]:
+                    m["hits"] = self.intel.assess_hash(m["sha256"]) if m.get("sha256") else []
         result["fingerprints"] = [self._fp_assess(t, fp, notes) for t, fp in fps[:12]]
         for lst in (result["connection"], result["host_pair"], result["dns"], result["eve_alerts"]):
             lst.sort(key=lambda e: e["_ts"])
@@ -2463,6 +2474,8 @@ class Api:
             log_changes = {k: v for k, v in changed.items() if k in ("eve_json", "fast_log", "alert_source")}
             if log_changes:
                 self.ingestor.reconfigure(log_changes)
+            if "osquery_retention_days" in changed:
+                self.cfg["osquery_retention_days"] = changed["osquery_retention_days"]
             if any(k in changed for k in userdata.HTTPS_KEYS):
                 self.cfg.update(changed)
                 restart = True
@@ -3019,6 +3032,95 @@ class Api:
                     self.intel.request_update(fid)
         return self.intel_status({})
 
+    # ---- osquery-Agents --------------------------------------------------------------
+
+    def agents(self, q):
+        cfg, rt = self.cfg, self.runtime
+        out = {"configured": bool(cfg.get("osquery")), "active": rt.get("osquery_active", False),
+               "error": rt.get("osquery_error"), "port": cfg["osquery_port"],
+               "retention_days": cfg["osquery_retention_days"], "nodes": [],
+               "interval": osq.SOCK_INTERVAL}
+        if self.osq:
+            since = int(time.time()) - 3600
+            with self.db() as c:
+                out["nodes"] = self.osq.nodes(c, since)
+            out["stats"] = dict(self.osq.stats)
+        return out
+
+    def agent_conns(self, q):
+        node = int(q["node"][0])
+        try:
+            hours = max(0.25, min(float(q.get("hours", ["1"])[0]), 24 * 30))
+        except ValueError:
+            hours = 1
+        since = int(time.time() - hours * 3600)
+        with self.db() as c:
+            rows, listen = self.osq.node_conns(c, node, since)
+            reps = self.assess_ips(c, [r["remote_addr"] for r in rows if is_global(r["remote_addr"])])
+        hashes = {}
+        for r in rows:
+            r["rep"] = compact_rep(reps.get(r["remote_addr"])) if r["remote_addr"] in reps else None
+            h = r.get("sha256")
+            if h and h not in hashes:
+                hashes[h] = self.intel.assess_hash(h)
+            r["hits"] = hashes.get(h, []) if h else []
+        return {"conns": rows, "listen": listen, "hours": hours}
+
+    def agents_setup(self, q):
+        """Alles, was man zum Einrichten eines Agents braucht (nur fuer Admins)."""
+        host = (q.get("host", [""])[0] or "").strip()[:255]
+        port = self.cfg["osquery_port"]
+        out = {"secret": self.osq.secret() if self.osq else None, "port": port, "cert": None, "cert_pem": None,
+               "flags": {}, "endpoints": osq.ENDPOINTS}
+        if os.path.exists(self.cfg["https_cert"]):
+            out["cert"] = tls.cert_info(self.cfg["https_cert"])
+            with open(self.cfg["https_cert"]) as f:
+                out["cert_pem"] = f.read()
+        if host and self.osq:
+            out["flags"] = {o: self.osq.flags_text(host, port, o) for o in ("linux", "windows", "macos")}
+        return out
+
+    def save_agents(self, body):
+        changes = {}
+        if "enabled" in body:
+            changes["osquery"] = bool(body["enabled"])
+        if "port" in body:
+            port = int(body["port"])
+            if not 1 <= port <= 65535:
+                raise ValueError("Port muss zwischen 1 und 65535 liegen")
+            if port in (self.cfg["listen_port"], self.cfg["https_port"]):
+                raise ValueError("Der Agent-Port muss sich von den Ports des Dashboards unterscheiden")
+            changes["osquery_port"] = port
+        if "retention_days" in body:
+            changes["osquery_retention_days"] = max(1, min(int(body["retention_days"]), 90))
+        new = dict(self.cfg, **changes)
+        if new["osquery"]:
+            try:
+                tls.prepare(new)
+            except RuntimeError as e:
+                raise ValueError("Zertifikat fuer den Agent-Port nicht verfuegbar: %s" % e)
+        if not self._write_config(changes):
+            raise ValueError("%s konnte nicht geschrieben werden" % userdata.settings_path(self.cfg))
+        restart = any(self.cfg.get(k) != v for k, v in changes.items() if k in ("osquery", "osquery_port"))
+        self.cfg.update(changes)
+        if restart:
+            restart_soon()
+        return {"ok": True, "restarting": restart}
+
+    def agents_secret(self, body):
+        if not self.osq:
+            raise ValueError("osquery-Agents sind nicht eingerichtet")
+        if body.get("regenerate"):
+            self.osq.secret(regenerate=True)
+        return {"ok": True}
+
+    def agent_delete(self, body):
+        if not self.osq:
+            raise ValueError("osquery-Agents sind nicht eingerichtet")
+        with self.db() as c:
+            n = self.osq.delete_node(c, int(body["node"]))
+        return {"ok": True, "deleted": n}
+
 
 # --------------------------------------------------------------------------
 # HTTP
@@ -3028,7 +3130,7 @@ class Api:
 PUBLIC_STATIC = {"/login", "/login.html", "/style.css"}
 # GET-Routen, die nur Admins sehen duerfen (Dateisystem, Benutzer, Server-Konfiguration)
 ADMIN_GET = {"/api/settings", "/api/settings/check", "/api/settings/find", "/api/users", "/api/https",
-             "/api/rules", "/api/rules/suggest", "/api/notify",
+             "/api/rules", "/api/rules/suggest", "/api/notify", "/api/agents/setup",
              "/api/userdata/export", "/api/userdata/backups", "/api/userdata/backup"}
 FORBIDDEN_MSG = "Nur Administratoren dürfen das. Dein Konto hat die Rolle „Nur lesen“."
 
@@ -3098,6 +3200,9 @@ def make_handler(api, auth, is_tls=False):
         "/api/beacons": api.beacons,
         "/api/report": api.report,
         "/api/notify": api.notify_settings,
+        "/api/agents": api.agents,
+        "/api/agents/conns": api.agent_conns,
+        "/api/agents/setup": api.agents_setup,
     }
     post_routes = {
         "/api/flags": api.set_flag,
@@ -3122,6 +3227,9 @@ def make_handler(api, auth, is_tls=False):
         "/api/notify/test": api.notify_test,
         "/api/notify/report": api.notify_report,
         "/api/intel/authkey": api.intel_set_key,
+        "/api/agents": api.save_agents,
+        "/api/agents/secret": api.agents_secret,
+        "/api/agents/delete": api.agent_delete,
     }
     open_admin = {"username": "", "role": "admin", "must_change": False}
 
@@ -3424,6 +3532,7 @@ def main():
     anomaly.migrate(conn)
     conn.executescript(rdns.SCHEMA)
     ctxflags.migrate(conn)
+    conn.executescript(osq.SCHEMA)
     conn.close()
     migrate_settings(cfg)
 
@@ -3458,6 +3567,20 @@ def main():
         rdns.Resolver(cfg, connect).start()
     _DB_PATH[0] = cfg["db_path"]
     host = cfg["listen_host"]
+
+    api.osq = osq.Osquery(cfg, connect)
+    api.osq.start_maintenance()
+    osq_server = None
+    api.runtime["osquery_active"] = False
+    if cfg.get("osquery"):
+        try:
+            osq_server = tls.TLSServer((host, cfg["osquery_port"]), osq.make_handler(api.osq), tls.prepare(cfg))
+            threading.Thread(target=osq_server.serve_forever, name="osquery", daemon=True).start()
+            api.runtime["osquery_active"] = True
+            log.info("osquery-Agents: Endpunkte auf https://%s:%d/osquery/...", host, cfg["osquery_port"])
+        except (RuntimeError, OSError) as e:
+            log.error("osquery-Port %d nicht nutzbar: %s", cfg["osquery_port"], e)
+            api.runtime["osquery_error"] = str(e)
 
     ctx = None
     if cfg["https"]:

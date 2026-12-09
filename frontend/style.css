@@ -528,3 +528,22 @@ td.actions-cell { width: 1%; }
 .preview-count { margin-top: 8px; font-weight: 600; color: var(--text-2); }
 td.endpoints { min-width: 150px; }
 td.ts-cell { min-width: 82px; }
+
+/* ---------- osquery-Agents ---------- */
+.agent-matches { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; }
+.agent-match { border-left: 3px solid var(--accent); padding: 2px 0 2px 10px; }
+.agent-match .mono { word-break: break-all; }
+.agent-cmd { max-height: 3.2em; overflow: hidden; }
+.proc .rep { margin-left: 4px; }
+table.agents td { vertical-align: top; }
+tr.agent-open td { border-bottom: 0; }
+tr.agent-detail > td { background: var(--surface-2); padding: 10px 12px 14px; }
+.agent-conns td .mono.cat { font-size: 11px; max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-listen { margin-top: 10px; }
+.agent-listen summary { cursor: pointer; color: var(--text-2); }
+.agent-setup { margin-top: 18px; border-top: 1px solid var(--border); padding-top: 12px; }
+.agent-setup h3 { margin: 0 0 8px; font-size: 15px; }
+.agent-steps { padding-left: 20px; margin: 8px 0 12px; }
+.agent-steps li { margin-bottom: 12px; line-height: 1.5; }
+.agent-steps pre { white-space: pre; font-size: 12px; }
+.agent-secret { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 4px; }

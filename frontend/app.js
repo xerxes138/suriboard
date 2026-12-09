@@ -68,7 +68,7 @@
     { h: 168, label: "7 Tage" }, { h: 720, label: "30 Tage" },
   ];
   const REFRESH_MS = 30000;
-  const FRONTEND_VERSION = "1.15.0";
+  const FRONTEND_VERSION = "1.16.0";
 
   async function api(path, opts) {
     const r = await fetch(path, { credentials: "same-origin", ...(opts || {}) });
@@ -658,6 +658,7 @@
               ${rep.verdict === "malicious" && html`<div class="err">Mindestens eine Adresse bzw. ein Hostname steht auf einer Blockliste. Diesen Alert genau prüfen.</div>`}`
             : null}
         </section>
+        ${data && html`<${AgentSection} agent=${data.agent} />`}
         ${data && data.fingerprints && data.fingerprints.length ? html`<section class="rep-section">
           <h4>TLS-Fingerprints</h4>
           <div class="cat">Aus TLS-/QUIC-Events dieser Verbindung und weiteren Verbindungen zwischen den beiden Hosts</div>
@@ -1786,6 +1787,215 @@ outputs:
         <div class="cat">Der Name per MAC gilt für alle Adressen des Geräts, auch für IPv6. Haben eine MAC und eine IP beide einen Namen, gewinnt die MAC.
           Alte Alerts zeigen den Namen des Geräts, das die IP <em>jetzt</em> hat.</div>
       </div>
+    </div>`;
+  }
+
+  // ------------------------------------------------------------------ osquery-Agents
+
+  const PROTO_NAMES = { 6: "TCP", 17: "UDP", 132: "SCTP" };
+  const AGENT_OFFLINE_S = 120;
+  const AGENT_OS = [["linux", "Linux"], ["windows", "Windows"], ["macos", "macOS"]];
+
+  function ProcName({ m }) {
+    const name = m.process || (m.path ? m.path.split(/[\\/]/).pop() : "");
+    return html`<span class="proc" title=${m.cmdline || m.path || ""}>
+      ${name ? html`<b>${name}</b>` : html`<span class="cat" title="Der Agent durfte den Prozess nicht lesen (osquery ohne Root-/Admin-Rechte?)">unbekannter Prozess</span>`}
+      ${m.pid > 0 ? html`<span class="cat"> PID ${m.pid}</span>` : null}
+      ${m.hits && m.hits.length ? html` <span class="rep malicious" title=${m.hits.map((x) => x.name || x.list || "").join(", ")}>⚠ Malware-Hash</span>` : null}
+    </span>`;
+  }
+
+  // Abschnitt in den Alert-Details: welches Programm hat die Verbindung aufgebaut?
+  function AgentSection({ agent }) {
+    if (!agent || !agent.agents.length) return null;
+    const exact = agent.matches.some((m) => m.match === "exact");
+    return html`<section class="rep-section">
+      <h4>Prozess auf dem Gerät <span class="cat">osquery</span></h4>
+      ${!agent.matches.length ? html`<div class="cat">${T("Auf {x} läuft ein Agent, die Verbindung wurde aber nicht erfasst. Vermutlich war sie kürzer als die Abfrage alle {n} s, oder der Agent war zu dem Zeitpunkt nicht erreichbar.",
+        { x: agent.agents.map((g) => g.hostname || g.ip).join(", "), n: agent.interval })}</div>`
+      : html`
+        ${!exact && html`<div class="cat">Nicht genau diese Verbindung, aber dasselbe Ziel vom selben Gerät kurz vor oder nach dem Alert.</div>`}
+        <div class="agent-matches">${agent.matches.map((m, i) => html`<div key=${i} class="agent-match">
+          <div><${ProcName} m=${m} /> <span class="cat">${T("auf {x}", { x: m.hostname || "?" })}</span>
+            ${m.match === "near" ? html` <span class="badge" title="Gleiches Ziel vom selben Gerät im Abstand von wenigen Minuten, nicht exakt dieselbe Verbindung">wahrscheinlich</span>` : null}</div>
+          ${m.path && html`<div class="mono cat">${m.path}</div>`}
+          ${m.cmdline && m.cmdline !== m.path && html`<div class="mono cat agent-cmd" title=${m.cmdline}>${m.cmdline}</div>`}
+          ${m.sha256 && html`<div class="mono cat">SHA256 ${m.sha256.slice(0, 16)}… <${CopyButton} text=${m.sha256} title="SHA256 des Programms kopieren" /></div>`}
+          ${m.hits && m.hits.length ? html`<div class="err">Das Programm steht auf einer Malware-Hash-Liste. Das Gerät sofort prüfen.</div>` : null}
+        </div>`)}</div>`}
+    </section>`;
+  }
+
+  function AgentConns({ node }) {
+    const [hours, setHours] = useState(1);
+    const [q, setQ] = useState("");
+    const [onlyExt, setOnlyExt] = useState(true);
+    const { data, error, loading } = useApi(`/api/agents/conns?node=${node.id}&hours=${hours}`, []);
+    const s = q.trim().toLowerCase();
+    const list = data && data.conns.filter((r) => {
+      if (onlyExt && !r.rep) return false;
+      return !s || [r.process, r.path, r.remote_addr, String(r.remote_port), r.rep && r.rep.name, r.rep && r.rep.asn]
+        .some((x) => x && x.toLowerCase().includes(s));
+    });
+    return html`<div class="agent-conns">
+      <div class="filters">
+        <input type="search" placeholder="Programm, Ziel, Port suchen …" value=${q} onChange=${(e) => setQ(e.target.value)} />
+        <label><input type="checkbox" checked=${onlyExt} onChange=${(e) => setOnlyExt(e.target.checked)} /> nur ins Internet</label>
+        <div class="seg">${[[1, "1 Std"], [24, "24 Std"], [168, "7 Tage"]].map(([h, l]) => html`
+          <button key=${h} class=${hours === h ? "active" : ""} onClick=${() => setHours(h)}>${l}</button>`)}</div>
+        ${list && html`<span class="cat">${list.length} von ${data.conns.length}${loading ? " …" : ""}</span>`}
+      </div>
+      ${error && html`<div class="err">${error}</div>`}
+      ${!list ? html`<div class="empty">lädt …</div>` : !list.length ? html`<div class="empty">Keine Verbindungen im Zeitraum.</div>` : html`
+      <div class="table-wrap"><table>
+        <thead><tr><th>Programm</th><th>Ziel</th><th>Reputation</th><th>Proto</th><th>zuerst</th><th>zuletzt</th></tr></thead>
+        <tbody>${list.map((r, i) => html`<tr key=${i}>
+          <td><${ProcName} m=${r} />${r.path && html`<div class="mono cat">${r.path}</div>`}</td>
+          <td class="nowrap"><${Endpoint} ip=${r.remote_addr} port=${r.remote_port} />${r.n > 1 ? html`<div class="cat">${T("{n} Verbindungen", { n: r.n })}</div>` : null}</td>
+          <td>${r.rep ? html`<${RepBadge} r=${r.rep} withName />` : html`<span class="cat">lokal</span>`}</td>
+          <td>${PROTO_NAMES[r.proto] || r.proto}</td>
+          <td class="nowrap" title=${fmtDateTime(r.first_seen)}>${fmtTime(r.first_seen, hours > 24)}</td>
+          <td class="nowrap" title=${fmtDateTime(r.last_seen)}>${fmtAgo(r.last_seen)}</td>
+        </tr>`)}</tbody>
+      </table></div>`}
+      ${data && data.listen.length > 0 && html`<details class="agent-listen"><summary>${T("Lauschende Ports ({n})", { n: data.listen.length })}</summary>
+        <ul class="blist">${data.listen.map((l, i) => html`<li key=${i}><div class="row">
+          <span class="name mono">${PROTO_NAMES[l.proto] || l.proto} ${l.address}:${l.port}</span>
+          <span class="num">${l.process || html`<span class="cat">?</span>`}</span></div></li>`)}</ul></details>`}
+    </div>`;
+  }
+
+  function AgentsPage({ tick }) {
+    const isAdmin = React.useContext(AdminCtx);
+    const [t, setT] = useState(0);
+    const { data, error } = useApi("/api/agents", [tick, t]);
+    const [open, setOpen] = useState(null);
+    const now = Date.now() / 1000;
+    const del = async (n) => {
+      if (!confirm(T("Agent „{x}“ und seine Daten löschen? Läuft osquery dort weiter, meldet er sich mit dem Enroll-Secret neu an.", { x: n.hostname || n.host_identifier }))) return;
+      try { await postJson("/api/agents/delete", { node: n.id }); setT((x) => x + 1); } catch (e) { alert(tr(e.message)); }
+    };
+    return html`<div class="grid">
+      <div class="card">
+        <div class="card-head"><div>
+          <h2>Agents (osquery)</h2>
+          <div class="sub"><a href="https://osquery.io/" target="_blank" rel="noopener noreferrer">osquery</a>${" "}
+            meldet auf Linux-, Windows- und macOS-Rechnern alle paar Sekunden die offenen Verbindungen mit dem zugehörigen Programm.
+            Das Dashboard verknüpft sie mit den Alerts von Suricata: In den Alert-Details steht dann, welches Programm die Verbindung aufgebaut hat.</div>
+        </div></div>
+        ${error && html`<div class="err">${error}</div>`}
+        ${data && html`<dl class="kv">
+          <dt>Empfang</dt><dd>${data.active ? html`<span class="check ok">✓ aktiv auf Port ${data.port}</span>`
+            : data.configured ? html`<span class="check bad">eingeschaltet, aber nicht aktiv${data.error ? ": " + data.error : ""}</span>`
+            : html`<span class="cat">${isAdmin ? "ausgeschaltet – unten einschalten" : "ausgeschaltet"}</span>`}</dd>
+          ${data.stats && data.stats.last_log && html`<dt>Zuletzt Daten</dt><dd>${fmtAgo(data.stats.last_log)} <span class="cat">· ${T("{n} Zeilen seit dem Start", { n: fmtNum(data.stats.rows) })}</span></dd>`}
+        </dl>`}
+        ${data && !data.nodes.length ? html`<div class="empty">${data.active ? "Noch kein Agent angemeldet." : "Keine Agents."}</div>` : data && html`
+        <div class="table-wrap"><table class="agents">
+          <thead><tr><th>Gerät</th><th>System</th><th>Adressen</th><th>zuletzt gesehen</th><th>letzte Stunde</th><th></th></tr></thead>
+          <tbody>${data.nodes.map((n) => {
+            const off = !n.last_seen || now - n.last_seen > AGENT_OFFLINE_S;
+            const ips = n.addrs.map((a) => a.address);
+            return html`<${React.Fragment} key=${n.id}><tr class=${open === n.id ? "agent-open" : ""}>
+              <td><b>${n.hostname || n.host_identifier}</b> ${ips[0] ? html`<${DevName} ip=${ips[0]} />` : null}
+                ${off ? html` <span class="badge warn">offline</span>` : null}
+                ${n.last_error && html`<div class="cat check bad" title=${n.last_error}>${n.last_error.slice(0, 80)}</div>`}</td>
+              <td>${n.os_name || "?"} ${n.os_version || ""}<div class="cat">${n.hardware || ""}${n.osquery_version ? " · osquery " + n.osquery_version : ""}</div></td>
+              <td class="mono">${ips.slice(0, 3).join(", ") || html`<span class="cat">${n.last_ip}</span>`}${ips.length > 3 ? " +" + (ips.length - 3) : ""}</td>
+              <td class="nowrap" title=${fmtDateTime(n.last_seen)}>${fmtAgo(n.last_seen)}</td>
+              <td class="nowrap">${T("{n} Verbindungen", { n: fmtNum(n.conns) })}<div class="cat">${T("{n} Programme", { n: fmtNum(n.processes) })}</div></td>
+              <td class="actions-cell"><div class="row-actions">
+                <button class="btn" onClick=${() => setOpen(open === n.id ? null : n.id)}>${open === n.id ? "Schließen" : "Verbindungen"}</button>
+                ${isAdmin && html`<button class="icon-btn" title="Agent löschen" onClick=${() => del(n)}>✕</button>`}
+              </div></td>
+            </tr>
+            ${open === n.id && html`<tr class="agent-detail"><td colspan="6"><${AgentConns} node=${n} /></td></tr>`}
+            </${React.Fragment}>`;
+          })}</tbody>
+        </table></div>`}
+      </div>
+      ${isAdmin && data && html`<${AgentSetup} st=${data} />`}
+    </div>`;
+  }
+
+  function AgentSetup({ st }) {
+    const [form, setForm] = useState({ enabled: st.configured, port: st.port, retention_days: st.retention_days });
+    const [host, setHost] = useState(location.hostname);
+    const [os, setOs] = useState("linux");
+    const [t, setT] = useState(0);
+    const { data: setup, error } = useApi(st.configured ? "/api/agents/setup?host=" + encodeURIComponent(host) : null, [t]);
+    const [msg, setMsg] = useState(null);
+    const [busy, setBusy] = useState(false);
+    const changed = form.enabled !== st.configured || Number(form.port) !== st.port || Number(form.retention_days) !== st.retention_days;
+    const save = async () => {
+      setBusy(true); setMsg(null);
+      try {
+        const r = await postJson("/api/agents", { enabled: form.enabled, port: Number(form.port), retention_days: Number(form.retention_days) });
+        if (r.restarting) {
+          setMsg({ text: T("Gespeichert. Das Dashboard startet neu …") });
+          setTimeout(() => window.location.reload(), 4000);
+        } else { setMsg({ text: T("Gespeichert.") }); setBusy(false); }
+      } catch (e) { setMsg({ err: true, text: e.message }); setBusy(false); }
+    };
+    const regen = async () => {
+      if (!confirm(T("Neues Enroll-Secret erzeugen? Bereits angemeldete Agents laufen weiter, neue brauchen das neue Secret."))) return;
+      await postJson("/api/agents/secret", { regenerate: true });
+      setT((x) => x + 1);
+    };
+    const names = setup && setup.cert && setup.cert.names ? setup.cert.names : [];
+    const hostOk = !names.length || names.includes(host) || names.includes(host.replace(/^\[|\]$/g, ""));
+    const download = (text, name) => {
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
+      a.download = name;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    };
+    const dir = os === "windows" ? "C:\\Program Files\\osquery\\" : os === "macos" ? "/var/osquery/" : "/etc/osquery/";
+    return html`<div class="card settings">
+      <h2>Agents einrichten</h2>
+      <div class="sub">Die Agents verbinden sich per HTTPS auf einen eigenen Port, der nur die osquery-Endpunkte kennt.
+        Sie melden sich mit einem gemeinsamen Enroll-Secret an. Das Dashboard kann auf den Geräten nichts ausführen, es empfängt nur Daten.</div>
+      <div class="field"><label class="switch"><input type="checkbox" checked=${form.enabled}
+        onChange=${(e) => setForm({ ...form, enabled: e.target.checked })} /><span class="slider"></span> osquery-Agents annehmen</label></div>
+      <div class="inline-form">
+        <div class="field"><label>Port</label>
+          <input type="number" min="1" max="65535" value=${form.port} onInput=${(e) => setForm({ ...form, port: e.target.value })} /></div>
+        <div class="field"><label>Verbindungen aufbewahren (Tage)</label>
+          <input type="number" min="1" max="90" value=${form.retention_days} onInput=${(e) => setForm({ ...form, retention_days: e.target.value })} /></div>
+      </div>
+      ${msg && html`<div class=${msg.err ? "err" : "okmsg"}>${msg.text}</div>`}
+      <div class="actions"><button class="btn primary" disabled=${busy || !changed} onClick=${save}>Speichern</button></div>
+
+      ${st.configured && html`<div class="agent-setup">
+        <h3>Agent installieren</h3>
+        ${error && html`<div class="err">${error}</div>`}
+        <div class="field"><label>Adresse, unter der die Agents das Dashboard erreichen</label>
+          <input type="text" class="mono" value=${host} onChange=${(e) => setHost(e.target.value.trim())} /></div>
+        ${!hostOk && html`<div class="warnmsg">${T("„{x}“ steht nicht im Zertifikat (gilt für {y}). osquery prüft den Namen und lehnt die Verbindung sonst ab.", { x: host, y: names.join(", ") })}</div>`}
+        <div class="seg" style=${{ margin: "8px 0" }}>${AGENT_OS.map(([k, l]) => html`
+          <button key=${k} class=${os === k ? "active" : ""} onClick=${() => setOs(k)}>${l}</button>`)}</div>
+        ${setup && html`<ol class="agent-steps">
+          <li>osquery installieren: Pakete für ${os === "linux" ? "Debian/Ubuntu (.deb) und Fedora (.rpm)" : os === "windows" ? "Windows (.msi)" : "macOS (.pkg)"} gibt es unter
+            ${" "}<a href="https://osquery.io/downloads" target="_blank" rel="noopener noreferrer">osquery.io/downloads</a>.</li>
+          <li>Zertifikat des Dashboards als <span class="mono">${dir}dashboard.pem</span> speichern:
+            ${" "}<button class="btn" onClick=${() => download(setup.cert_pem, "dashboard.pem")}>dashboard.pem herunterladen</button>
+            ${setup.cert && setup.cert.fingerprint && html`<div class="cat">SHA-256: <span class="mono">${setup.cert.fingerprint}</span></div>`}</li>
+          <li>Enroll-Secret in die Datei <span class="mono">${dir}enroll_secret</span> schreiben${os === "windows" ? ":" : html` (<span class="mono">chmod 600</span>):`}
+            <div class="agent-secret"><span class="mono">${setup.secret}</span> <${CopyButton} text=${setup.secret} title="Enroll-Secret kopieren" />
+              <button class="btn" onClick=${() => download(setup.secret + "\n", "enroll_secret")}>herunterladen</button>
+              <button class="link" onClick=${regen}>neu erzeugen</button></div></li>
+          <li>Diese Einstellungen als <span class="mono">${dir}osquery.flags</span> speichern:
+            <div class="fp-setup"><pre class="mono">${setup.flags[os]}</pre></div>
+            <${CopyButton} text=${setup.flags[os]} label="Kopieren" title="osquery.flags kopieren" />
+            ${" "}<button class="btn" onClick=${() => download(setup.flags[os], "osquery.flags")}>herunterladen</button></li>
+          <li>Dienst starten: ${os === "linux" ? html`<span class="mono">sudo systemctl enable --now osqueryd</span>`
+            : os === "windows" ? html`<span class="mono">Restart-Service osqueryd</span> <span class="cat">(PowerShell als Administrator)</span>`
+            : html`<span class="mono">sudo osqueryctl start</span>`}
+            <div class="cat">Nach einigen Sekunden erscheint der Rechner oben in der Liste. Netzwerkadressen und Programm-Hashes kommen nach etwa zwei Minuten dazu.</div></li>
+        </ol>`}
+        <div class="cat">${T("osquery muss mit Root- bzw. Administratorrechten laufen (wie der installierte Dienst), sonst sieht es nur die eigenen Prozesse. Verbindungen, die kürzer als {n} s sind, können fehlen. Smartphones und Geräte ohne osquery bleiben bei den Netzwerkdaten von Suricata.", { n: st.interval })}</div>
+      </div>`}
     </div>`;
   }
 
@@ -3791,6 +4001,7 @@ outputs:
       ["signatures", "Signaturen", summary && summary.new_signatures],
       ["live", "Live"],
       ["devices", "Geräte"],
+      ["agents", "Agents"],
       ["fingerprints", "Fingerprints", summary && summary.fp_hits],
       ["anomalies", "Anomalien", summary && summary.anomalies_open],
       ["report", "Bericht"],
@@ -3850,6 +4061,7 @@ outputs:
         ${tab === "signatures" && html`<${SignaturesPage} hours=${hours} tick=${tick} refresh=${refresh} goAlerts=${goAlerts} />`}
         ${tab === "live" && html`<${LivePage} theme=${theme} goAlerts=${goAlerts} />`}
         ${tab === "devices" && html`<${DevicesPage} tick=${tick} goAlerts=${goAlerts} />`}
+        ${tab === "agents" && html`<${AgentsPage} tick=${tick} />`}
         ${tab === "anomalies" && html`<${AnomaliesPage} tick=${tick} refresh=${refresh} isAdmin=${isAdmin} />`}
         ${tab === "fingerprints" && html`<${FingerprintsPage} hours=${hours} tick=${tick} refresh=${refresh} isAdmin=${isAdmin} />`}
         ${tab === "report" && html`<${ReportPage} tick=${tick} isAdmin=${isAdmin} />`}

@@ -57,8 +57,10 @@ SECTION_LABELS = {
 # Einstellungen, die im Browser geaendert werden und in data/settings.json liegen
 NOTIFY_KEYS = ("notify_url", "alert_notify", "anomaly_notify_min_severity", "report_weekly")
 SETTING_KEYS = ("eve_json", "fast_log", "alert_source", "https", "https_port", "http_redirect",
-                "rules_dir", "local_rules", "suricata_yaml", "rules_reload") + NOTIFY_KEYS + ("abusech_auth_key",)
-HTTPS_KEYS = ("https", "https_port", "http_redirect")
+                "rules_dir", "local_rules", "suricata_yaml", "rules_reload") + NOTIFY_KEYS + ("abusech_auth_key",
+                "osquery", "osquery_port", "osquery_retention_days")
+# Aenderungen an diesen Schluesseln brauchen einen Neustart (Server-Ports)
+HTTPS_KEYS = ("https", "https_port", "http_redirect", "osquery", "osquery_port")
 CONTENT_SECTIONS = ("device_names", "flags", "flag_rules", "fp_notes", "anomaly_mutes", "feeds")
 RULE_PATH_KEYS = ("rules_dir", "local_rules", "suricata_yaml")
 
@@ -201,6 +203,15 @@ def _clean_settings(s):
         if v and not re.match(r"^[A-Za-z0-9_-]{8,128}$", v):
             raise ValueError("Auth-Key ungültig (nur Buchstaben, Ziffern, - und _)")
         out["abusech_auth_key"] = v
+    if "osquery" in s:
+        out["osquery"] = bool(s["osquery"])
+    if "osquery_port" in s:
+        p = int(s["osquery_port"])
+        if not 1 <= p <= 65535:
+            raise ValueError("osquery_port ungültig")
+        out["osquery_port"] = p
+    if "osquery_retention_days" in s:
+        out["osquery_retention_days"] = max(1, min(int(s["osquery_retention_days"]), 90))
     return out
 
 
