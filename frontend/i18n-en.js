@@ -514,7 +514,7 @@ window.I18N_EN = {
   "Benachrichtigungen sind nicht aktiv": "Notifications are not active",
 
   // ---- osquery agents
-  "Agents": "Agents", "Agents (osquery)": "Agents (osquery)", "unbekannter Prozess": "unknown process",
+  "Agents": "Agents", "Agents (osquery)": "Agents (osquery)", "osquery meldet ({x}):": "osquery reports ({x}):", "unbekannter Prozess": "unknown process",
   "Der Agent durfte den Prozess nicht lesen (osquery ohne Root-/Admin-Rechte?)": "The agent was not allowed to read the process (osquery without root/admin rights?)",
   "⚠ Malware-Hash": "⚠ Malware hash", "Prozess auf dem Gerät": "Process on the device",
   "Auf {x} läuft ein Agent, die Verbindung wurde aber nicht erfasst. Vermutlich war sie kürzer als die Abfrage alle {n} s, oder der Agent war zu dem Zeitpunkt nicht erreichbar.": "An agent runs on {x}, but the connection was not captured. It was probably shorter than the query every {n} s, or the agent was not reachable at that time.",

@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS osq_nodes (
     last_seen       INTEGER,
     last_ip         TEXT,
     last_config     INTEGER,
-    last_error      TEXT
+    last_error      TEXT,
+    last_error_at   INTEGER
 );
 -- Adressen der Netzwerkkarten eines Agents (verbindet den Agent mit dem Geraet im Dashboard)
 CREATE TABLE IF NOT EXISTS osq_addrs (
@@ -177,6 +178,14 @@ def is_loopback(ip):
         return False
 
 
+def migrate(conn):
+    """Spalten, die nach Version 1.16.0 dazugekommen sind."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(osq_nodes)")}
+    if "last_error_at" not in cols:
+        conn.execute("ALTER TABLE osq_nodes ADD COLUMN last_error_at INTEGER")
+        conn.commit()
+
+
 class Osquery:
     def __init__(self, cfg, connect):
         self.cfg = cfg
@@ -191,6 +200,7 @@ class Osquery:
         conn = self.connect(self.cfg["db_path"])
         try:
             conn.executescript(SCHEMA)
+            migrate(conn)
         finally:
             conn.close()
 
@@ -301,8 +311,8 @@ class Osquery:
             if kind == "status":
                 errs = [d for d in data if isinstance(d, dict) and _int(d.get("severity")) >= 2]
                 if errs:
-                    c.execute("UPDATE osq_nodes SET last_error=? WHERE id=?",
-                              (_clip(errs[-1].get("message"), 500), nid))
+                    c.execute("UPDATE osq_nodes SET last_error=?, last_error_at=? WHERE id=?",
+                              (_clip(errs[-1].get("message"), 500), now, nid))
                 return {}
             if kind != "result":
                 return {}
@@ -539,6 +549,8 @@ class Osquery:
             "--logger_tls_period=5",
             "--host_identifier=uuid",
             "--disable_distributed=true",
+            # ereignisbasierte Tabellen werden nicht genutzt; spart u. a. den udev-Monitor
+            "--disable_events=true",
         ]
         return "\n".join(lines) + "\n"
 

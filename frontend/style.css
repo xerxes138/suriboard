@@ -540,6 +540,7 @@ tr.agent-open td { border-bottom: 0; }
 tr.agent-detail > td { background: var(--surface-2); padding: 10px 12px 14px; }
 .agent-conns td .mono.cat { font-size: 11px; max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-listen { margin-top: 10px; }
+.agent-err { color: var(--serious); max-width: 360px; }
 .agent-listen summary { cursor: pointer; color: var(--text-2); }
 .agent-setup { margin-top: 18px; border-top: 1px solid var(--border); padding-top: 12px; }
 .agent-setup h3 { margin: 0 0 8px; font-size: 15px; }

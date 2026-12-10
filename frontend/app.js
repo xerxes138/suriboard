@@ -68,7 +68,7 @@
     { h: 168, label: "7 Tage" }, { h: 720, label: "30 Tage" },
   ];
   const REFRESH_MS = 30000;
-  const FRONTEND_VERSION = "1.16.0";
+  const FRONTEND_VERSION = "1.16.1";
 
   async function api(path, opts) {
     const r = await fetch(path, { credentials: "same-origin", ...(opts || {}) });
@@ -888,6 +888,19 @@
   }
 
   const PAGE = 50;
+  const TABLE_PAGE = 100;
+
+  function Pager({ page, setPage, total, size, label }) {
+    const pages = Math.max(1, Math.ceil(total / size));
+    if (pages <= 1 && !label) return null;
+    return html`<div class="pager">
+      ${label && html`<span>${label}</span>`}
+      ${pages > 1 && html`
+        <button class="btn" disabled=${page === 0} onClick=${() => setPage(page - 1)}>← zurück</button>
+        <span>Seite ${page + 1} / ${pages}</span>
+        <button class="btn" disabled=${page + 1 >= pages} onClick=${() => setPage(page + 1)}>weiter →</button>`}
+    </div>`;
+  }
   const REP_FILTERS = [
     ["", "alle"],
     ["hide_known", "bekannte Dienste ausblenden"],
@@ -1591,6 +1604,11 @@
       });
     }, [data, q, view, showHarmless, names]);
     const hidden = data ? data.items.filter((a) => a.harmless).length : 0;
+    const [page, setPage] = useState(0);
+    useEffect(() => setPage(0), [q, view, showHarmless, hours]);
+    const pages = Math.max(1, Math.ceil(items.length / TABLE_PAGE));
+    const cur = Math.min(page, pages - 1);
+    const shown = items.slice(cur * TABLE_PAGE, (cur + 1) * TABLE_PAGE);
 
     return html`<div>
       <div class="card mb">
@@ -1627,7 +1645,7 @@ outputs:
           : !items.length ? html`<div class="empty">${data.items.length ? "Nichts passt zum Filter." : "Im Zeitraum keine Fingerprints gesehen."}</div>`
           : html`<div class="table-wrap"><table class="fp-table">
             <thead><tr><th>Fingerprint</th><th>Geräte</th><th>Ziele</th><th class="num">Verbindungen</th><th>Zuerst gesehen</th><th>Zuletzt</th>${isAdmin && html`<th></th>`}</tr></thead>
-            <tbody>${items.map((a) => html`<tr key=${a.type + a.fp} class=${(a.harmless ? "harmless " : "") + (a.is_new && !a.harmless ? "is-new" : "")}>
+            <tbody>${shown.map((a) => html`<tr key=${a.type + a.fp} class=${(a.harmless ? "harmless " : "") + (a.is_new && !a.harmless ? "is-new" : "")}>
               <td class="fp-cell">
                 <${FpHead} a=${a} />
                 ${a.is_new && !a.harmless ? html` <span class="badge new">NEU</span>` : null}
@@ -1640,7 +1658,8 @@ outputs:
               <td class="nowrap">${fmtAgo(a.last_seen)}</td>
               ${isAdmin && html`<td><button class="btn" onClick=${() => setEdit(a)}>${a.note || a.harmless ? "Bearbeiten" : "Notiz / harmlos"}</button></td>`}
             </tr>`)}</tbody>
-          </table></div>`}
+          </table></div>
+          <${Pager} page=${cur} setPage=${setPage} total=${items.length} size=${TABLE_PAGE} />`}
         ${data && data.any_data ? html`<div class="cat" style=${{ marginTop: 12 }}>
           ${Object.entries(data.types).map(([t, n]) => fmtNum(n) + " " + FP_TYPE_LABEL[t]).join(" · ")} im Zeitraum.
           „NEU“ = erstmals in den letzten ${data.new_hours} Std gesehen. JA3 ist nicht eindeutig – verschiedene Programme können denselben Hash haben. Ein Treffer ist ein Hinweis, kein Beweis: Gerät und Ziele ansehen.</div>` : null}
@@ -1899,7 +1918,8 @@ outputs:
             return html`<${React.Fragment} key=${n.id}><tr class=${open === n.id ? "agent-open" : ""}>
               <td><b>${n.hostname || n.host_identifier}</b> ${ips[0] ? html`<${DevName} ip=${ips[0]} />` : null}
                 ${off ? html` <span class="badge warn">offline</span>` : null}
-                ${n.last_error && html`<div class="cat check bad" title=${n.last_error}>${n.last_error.slice(0, 80)}</div>`}</td>
+                ${n.last_error && n.last_error_at && now - n.last_error_at < 86400 && html`<div class="cat agent-err" title=${n.last_error}>
+                  ${T("osquery meldet ({x}):", { x: fmtAgo(n.last_error_at) })} ${n.last_error.slice(0, 100)}</div>`}</td>
               <td>${n.os_name || "?"} ${n.os_version || ""}<div class="cat">${n.hardware || ""}${n.osquery_version ? " · osquery " + n.osquery_version : ""}</div></td>
               <td class="mono">${ips.slice(0, 3).join(", ") || html`<span class="cat">${n.last_ip}</span>`}${ips.length > 3 ? " +" + (ips.length - 3) : ""}</td>
               <td class="nowrap" title=${fmtDateTime(n.last_seen)}>${fmtAgo(n.last_seen)}</td>
@@ -2723,7 +2743,13 @@ outputs:
   }
 
   function FilesCard({ hours, tick }) {
-    const { data, error } = useApi(`/api/files?hours=${hours}`, [tick]);
+    const [page, setPage] = useState(0);
+    useEffect(() => setPage(0), [hours]);
+    const { data, error } = useApi(`/api/files?hours=${hours}&limit=${TABLE_PAGE}&offset=${page * TABLE_PAGE}`, [tick]);
+    // Liste ist geschrumpft (z. B. nach Auffrischen): auf die letzte vorhandene Seite springen
+    useEffect(() => {
+      if (data && page > 0 && !data.items.length && data.total) setPage(Math.ceil(data.total / TABLE_PAGE) - 1);
+    }, [data]);
     return html`<div class="card mb">
       <h2>Übertragene Dateien</h2>
       <div class="sub">Dateien, die Suricata in unverschlüsselten Verbindungen (HTTP, SMB, FTP, SMTP …) gesehen hat. Ihre Hashes werden mit MalwareBazaar (abuse.ch) verglichen.</div>
@@ -2751,7 +2777,8 @@ outputs:
             <td><span class="mono">${f.local_ip}</span> <${DevName} ip=${f.local_ip} /></td>
             <td class="nowrap" title=${fmtDateTime(f.last_seen)}>${fmtAgo(f.last_seen)}${f.count > 1 ? html`<div class="cat">${f.count}×</div>` : null}</td>
           </tr>`)}</tbody>
-        </table></div>`}
+        </table></div>
+        <${Pager} page=${page} setPage=${setPage} total=${data.total} size=${TABLE_PAGE} />`}
       ${data && data.any_data ? html`<div class="cat" style=${{ marginTop: 10 }}>${T("{n} Dateien im Zeitraum, {h} auf einer Malware-Liste.", { n: fmtNum(data.total), h: fmtNum(data.hits) })} MalwareBazaar enthält die Hashes der letzten 48 Stunden.</div>` : null}
     </div>`;
   }

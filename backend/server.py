@@ -48,7 +48,7 @@ import ctxflags
 import rdns
 import osq
 
-VERSION = "1.16.0"
+VERSION = "1.16.1"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.dirname(BASE_DIR)
@@ -2885,7 +2885,13 @@ class Api:
         for r in rows:
             r["hits"] = self.intel.assess_hash(r["hash"], r["md5"])
         rows.sort(key=lambda r: (not r["hits"], -(r["last_seen"] or 0)))
-        return {"items": rows[:300], "total": len(rows), "hits": sum(1 for r in rows if r["hits"]),
+        try:
+            limit = max(1, min(int(q.get("limit", ["100"])[0]), 500))
+            offset = max(0, int(q.get("offset", ["0"])[0]))
+        except ValueError:
+            raise ValueError("limit/offset ungültig")
+        return {"items": rows[offset:offset + limit], "total": len(rows), "offset": offset, "limit": limit,
+                "hits": sum(1 for r in rows if r["hits"]),
                 "any_data": bool(any_data), "fileinfo_events": fileinfo,
                 "feeds_loaded": self.intel.hash_feeds_loaded()}
 
@@ -3533,6 +3539,7 @@ def main():
     conn.executescript(rdns.SCHEMA)
     ctxflags.migrate(conn)
     conn.executescript(osq.SCHEMA)
+    osq.migrate(conn)
     conn.close()
     migrate_settings(cfg)
 
