@@ -64,6 +64,7 @@ A lightweight web dashboard for Suricata (IPS/IDS) on a Raspberry Pi, similar in
   - **Search** for IP, name, MAC, domain or network operator: matches get a ring, Enter selects the first one.
   - **Pause and rewind:** while paused, a slider steps back through the last 5 minutes the view was open.
   - Filters: only connections with alerts, show/hide LAN-internal connections, multicast/broadcast and DNS, group domains on/off. The header shows a small graph of the events per second.
+- **Network performance („Netzperformance“):** how much data flows where, how fast the line answers and where the bottleneck is, as a graph like the live view: devices on the left, the router, the line to the provider in the middle, the destination networks on the right. See [Network performance](#network-performance).
 - **Devices („Geräte“):** your own names for local devices. They appear in alerts, top lists, alert details and the live view, where a device can also be named directly in the detail panel.
   - If the **MAC address** is known, the name is tied to it. It survives a new IP from DHCP and applies to all of the device's addresses, including IPv6. Without a MAC the name is tied to the IP.
   - MAC addresses come from the `ether` field in eve.json (set `ethernet: yes` for the `eve-log` in `suricata.yaml`, Suricata 7+) and from DHCP events, which also provide the host name the device reports itself. That name is shown as long as no own name is set.
@@ -287,6 +288,34 @@ The number on the tab shows open warnings. New warnings are also logged (`journa
 - Devices whose traffic Suricata does not see (e.g. on the same switch segment without a mirror port) have no or only a partial profile.
 - Updates, new apps or holidays occasionally cause warnings. That is what "done" and "stop reporting" are for.
 
+## Network performance
+
+The „Netzperformance“ tab shows the traffic of the chosen period (5 min to 24 h) as a graph:
+
+- **Devices** (left) with download and upload rate, the share of the line they use and, with ping enabled, their latency. Dashed purple edges are transfers inside the LAN.
+- **Router** and **provider** with their latency. The router's address is the default gateway of the Pi; the provider is the first router outside your private networks on the way to the internet.
+- **The line to the provider** (middle) as a pipe with two lanes: download on top, upload below. The fill shows the utilisation (green < 60 %, yellow < 85 %, red above), the moving dots the direction of the data. Above and below: rate, bandwidth, utilisation and the peak minute.
+- **Destination networks** (right), grouped by network operator (AS) and country, with the rates.
+
+Clicking a node or the line opens the details on the right: where a device sends its data, which devices use a network, the hops to the internet. Without a selection the panel lists the **bottlenecks** found:
+
+- line saturated (on average ≥ 70/85 % or peak minutes above 90 %), with the largest consumer
+- latency rising under load (**bufferbloat**): latency in busy minutes against quiet ones
+- slow router (> 20 ms, typically Wi-Fi or an overloaded router), delay at the provider (> 50 ms on top of the router), delay further out in the internet, packet loss
+- devices with a poor connection (only those that answer ping at all), slow DNS servers (> 150 ms)
+- the Pi itself: packet loss of Suricata or high CPU load
+
+Below the graph: throughput over time with the bandwidth as a line, and latency over time.
+
+**Settings** (on the tab, admins only): download and upload in Mbit/s from a speed test (`wan_down_mbit`, `wan_up_mbit`). Without them there is no utilisation. The active latency measurement (`netperf_ping`) is **off by default**. When switched on, the Pi pings the router, the provider's first router and the internet targets (`netperf_ping_targets`, default `1.1.1.1` and `9.9.9.9`) every 10 s, and the active local IPv4 devices every 30 s (`netperf_ping_devices`). It uses unprivileged ICMP sockets, which `net.ipv4.ping_group_range` allows on Raspberry Pi OS and Debian (set by systemd). Without them it times TCP connection set-ups instead; the provider's router and the devices are then not measured.
+
+**How the numbers come about:**
+
+- Bytes per device and destination come from the `flow` events. Suricata writes a flow only when it ends (when it is closed, or after a timeout without packets, for TCP 10 minutes by default), so the bytes are spread over the minutes the connection lasted, and a running download shows up when it ends. The total from the sensor (`decoder.bytes` from the `stats` events) includes running connections. The difference is added to the utilisation as an estimate (marked „≈“), split like the traffic of the last hour.
+- DNS latency is the time between query and answer in the `dns` events, per DNS server. If the devices ask the router or a Pi-hole, this is the time including its upstream lookups.
+- IPv6: global addresses of local devices are recognised by the router's MAC address (needs `ethernet: yes` in `suricata.yaml`) and counted for the IPv4 address with the same MAC.
+- Data is kept for at most 7 days (`net_flows`), ping and DNS times for `retention_days`.
+
 ## Notifications
 
 Settings → „Benachrichtigungen“ (or `notify_url` in `config.json`). Every message is a plain text HTTP POST with ntfy headers (title, priority, tags), so it works with the [ntfy app](https://ntfy.sh) and any webhook that accepts plain text. For ntfy.sh, make up a long secret topic, enter `https://ntfy.sh/<topic>` and subscribe to the same topic in the app. The topic name acts like a password. A self-hosted ntfy server works the same way.
@@ -462,6 +491,11 @@ The shipped configuration is called `config.example.json`, so copying the progra
 | `osquery` | `false` | Accept osquery agents (also in the Agents tab) |
 | `osquery_port` | `8444` | HTTPS port for the osquery endpoints |
 | `osquery_retention_days` | `7` | How long agent connections are kept |
+| `wan_down_mbit` | `0` | Download bandwidth of the internet connection in Mbit/s (from a speed test; 0 = unknown, also on the Netzperformance tab) |
+| `wan_up_mbit` | `0` | Upload bandwidth in Mbit/s |
+| `netperf_ping` | `false` | Measure latency actively (ping to router, provider, internet targets and devices) |
+| `netperf_ping_targets` | `["1.1.1.1", "9.9.9.9"]` | Up to 5 public IPv4 addresses pinged as internet targets |
+| `netperf_ping_devices` | `true` | With `netperf_ping`: also ping the active local devices |
 | `custom_feeds` | `[]` | Your own lists, e.g. `[{"id": "mine", "name": "My list", "url": "https://…/ips.txt", "kind": "ip", "category": "malicious", "interval_h": 12}]`. `kind` is `ip` (IP/CIDR per line), `domain`, `ja3` or `ja4` (hash per line, optionally `,label`), `cert` (SHA1 per line) or `hash` (SHA256/MD5 per line); `category` is `malicious` or `suspicious`. |
 
 The database is `data/suricata.db`. It also contains your harmless marks, device names and users. For backups, the export (see above) is better suited than a copy of the database.
@@ -508,6 +542,7 @@ backend/notify.py           notifications (ntfy/webhook): alerts, weekly report
 backend/ctxflags.py         harmless marks with context (signature only for certain peers)
 backend/rdns.py             names of local devices via reverse DNS
 backend/rules.py            own blocking rules: build, read/write local.rules, check suricata.yaml, reload
+backend/netperf.py          network performance: traffic per device/network, DNS latency, optional ping
 backend/osq.py              osquery TLS endpoints (enroll, config, log), agent data, matching with alerts
 frontend/index.html         entry point
 frontend/login.html         login page
@@ -544,6 +579,7 @@ All calls except `POST /api/login` need the session cookie (otherwise `401`). Mo
 `GET /api/fingerprints?hours=24` · `POST /api/fingerprints/note {"type":"ja4","fp":"t13d…","label":"Home Assistant","harmless":true}` · `GET /api/intel/lookup?q=<IP|domain|JA3|JA4|cert SHA1|file SHA256|MAC>`
 `GET /api/sensor?hours=24` · `GET /api/certs?hours=24` · `GET /api/files?hours=24&limit=100&offset=0` · `GET /api/beacons?hours=24` · `GET /api/report?days=7`
 `GET /api/notify` · `POST /api/notify {"notify_url":"…","alert_notify":"off|malicious|suspicious","anomaly_notify_min_severity":"medium","report_weekly":true}` · `POST /api/notify/test {"notify_url":"…"}` · `POST /api/notify/report {"days":7}` · `POST /api/intel/authkey {"key":"…"}` (empty key removes it)
+`GET /api/netperf?window=300|900|3600|21600|86400` · `POST /api/netperf/settings {"wan_down_mbit":3.8,"wan_up_mbit":2.5,"netperf_ping":false,"netperf_ping_targets":["1.1.1.1"],"netperf_ping_devices":true}`
 `GET /api/https` · `POST /api/https {"enabled":true,"https_port":8443,"http_redirect":true,"regenerate":false}` (restarts the service)
 `GET /api/agents` · `GET /api/agents/conns?node=<id>&hours=1` · `GET /api/agents/setup?host=<address>` (secret, certificate, flags) · `POST /api/agents {"enabled":true,"port":8444,"retention_days":7}` (restarts the service when enabled/port change) · `POST /api/agents/secret {"regenerate":true}` · `POST /api/agents/delete {"node":<id>}`
 

@@ -36,6 +36,7 @@ from urllib.parse import parse_qs, urlparse
 import threatintel
 from threatintel import ThreatIntel, is_global, norm_domain, FP_TYPES, RE_MD5, RE_JA4, RE_JA4S
 from live import LiveTracker, addr_kind
+import netperf
 import auth as authmod
 from auth import Auth, AuthError
 import tls
@@ -48,7 +49,7 @@ import ctxflags
 import rdns
 import osq
 
-VERSION = "1.16.1"
+VERSION = "1.17.0"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.dirname(BASE_DIR)
@@ -117,6 +118,13 @@ DEFAULT_CONFIG = {
     "osquery": False,
     "osquery_port": 8444,
     "osquery_retention_days": 7,
+    # Netzperformance: Bandbreite des Internetanschlusses in Mbit/s (0 = unbekannt, keine Auslastung)
+    "wan_down_mbit": 0,
+    "wan_up_mbit": 0,
+    # Aktive Latenzmessung (Ping zu Router, Provider, Internet-Zielen und lokalen Geraeten)
+    "netperf_ping": False,
+    "netperf_ping_targets": ["1.1.1.1", "9.9.9.9"],
+    "netperf_ping_devices": True,
 }
 
 log = logging.getLogger("suricata-dashboard")
@@ -765,6 +773,7 @@ class Ingestor(threading.Thread):
         self.live = LiveTracker(self.alerts_from_eve)
         # intel wird in main() gesetzt (ThreatIntel entsteht nach dem Ingestor)
         self.profiler = anomaly.Profiler(None) if cfg.get("anomaly_detection", True) else None
+        self.netperf = netperf.Collector()   # intel wird in main() gesetzt
         self._migrate_live_hosts()
 
     def _migrate_live_hosts(self):
@@ -922,8 +931,10 @@ class Ingestor(threading.Thread):
 
         if et == "flow":
             f = ev.get("flow") or {}
+            macs = ether_macs(ev)
             if self.profiler:
-                self.profiler.flow(ev, ts, *ether_macs(ev))
+                self.profiler.flow(ev, ts, *macs)
+            self.netperf.flow(ev, macs[0], macs[1], ts)
             nbytes = int(f.get("bytes_toserver", 0)) + int(f.get("bytes_toclient", 0))
             pkts = int(f.get("pkts_toserver", 0)) + int(f.get("pkts_toclient", 0))
             proto = ev.get("proto") or "?"
@@ -938,6 +949,7 @@ class Ingestor(threading.Thread):
                 b.talk(hour, "dest_port", "%s/%s" % (proto, ev.get("dest_port")), nbytes)
         elif et == "dns":
             dns = ev.get("dns") or {}
+            self.netperf.dns(ev, netperf.event_time(ev))
             name = dns_query_name(dns)
             if name:
                 b.talk(hour, "dns", name)
@@ -1047,6 +1059,7 @@ class Ingestor(threading.Thread):
                     b.index,
                 )
             self._flush_hosts(c, b)
+            self.netperf.flush(c)
             if self.profiler:
                 self.profiler.flush(c)
             for table, col, d in (("fp_clients", "ip", b.fp_clients), ("fp_servers", "server", b.fp_servers)):
@@ -1120,6 +1133,7 @@ class Ingestor(threading.Thread):
             c.execute("DELETE FROM files WHERE last_seen < ?", (cutoff,))
             c.execute("DELETE FROM sensor_stats WHERE minute < ?", (cutoff,))
             anomaly.cleanup(c, self.cfg["retention_days"])
+            netperf.cleanup(c, self.cfg["retention_days"])
         self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         log.info("Aufraeumen: Daten aelter als %d Tage geloescht", self.cfg["retention_days"])
 
@@ -1224,6 +1238,7 @@ class Api:
         self.rules_file = rulesmod.RulesFile(os.path.dirname(cfg["db_path"]))
         self.reloader = rulesmod.Reloader()
         self.osq = None       # osq.Osquery, von main gesetzt
+        self.prober = None    # netperf.Prober, von main gesetzt
         self.ctx = ctxflags.Evaluator(lambda c, ips: self.assess_ips(c, ips, keep_names=100))
 
     @contextlib.contextmanager
@@ -2846,6 +2861,49 @@ class Api:
             "hours": hours,
         }
 
+    # --- Netzperformance ----------------------------------------------------------
+
+    def netperf(self, q):
+        window = int(q.get("window", ["900"])[0])
+        now = int(time.time())
+        with self.db() as c:
+            hour = [d for d in self._sensor_deltas(c, now - 3600) if d["minute"] >= now - 3600]
+            sensor = {"drop_pct": enrich.drop_pct(hour), "load": netperf.cpu_load(),
+                      "gaps": sum(d["gaps"] or 0 for d in hour) if any(d["gaps"] is not None for d in hour) else None}
+            r = netperf.query(c, self.cfg, window, self.intel,
+                              self.prober.state() if self.prober else None, sensor)
+        keys = {d["key"] for d in r["devices"]}
+        keys.update(p["peer"][4:] for d in r["devices"] for p in d["peers"])
+        labels = self._dev_labels(keys)
+        for d in r["devices"]:
+            d["label"] = labels.get(d["key"])
+            for p in d["peers"]:
+                p["label"] = labels.get(p["peer"][4:])
+        dm = self.device_map()
+        gw = netperf.default_gateway()
+        st = r["ping"] or {}
+        gw_ip = ((st.get("targets") or {}).get("gateway") or {}).get("ip") or gw
+        r["gateway"] = {"ip": gw_ip, "name": (dm.get(gw_ip) or {}).get("name") if gw_ip else None}
+        r["dns"] = [dict(x, name=(dm.get(x["server"]) or {}).get("name") if addr_kind(x["server"]) == "device"
+                         else (compact_rep(self.intel.assess_ip(x["server"])) or {}).get("asn"))
+                    for x in r["dns"]]
+        r["settings"] = {k: self.cfg.get(k) for k in userdata.NETPERF_KEYS}
+        return r
+
+    def netperf_devices(self):
+        """Aktive lokale IPv4-Adressen (fuer die Geraete-Pings)."""
+        with self.db() as c:
+            return [row["ip"] for row in c.execute(
+                "SELECT ip FROM hosts WHERE last_seen >= ? AND ip NOT LIKE '%:%' ORDER BY last_seen DESC LIMIT 60",
+                (int(time.time()) - 600,))]
+
+    def save_netperf(self, body):
+        changes = userdata._clean_settings({k: body[k] for k in userdata.NETPERF_KEYS if k in body})
+        if changes:
+            self._write_config(changes)
+            self.cfg.update(changes)
+        return {"ok": True, "settings": {k: self.cfg.get(k) for k in userdata.NETPERF_KEYS}}
+
     # --- TLS-Zertifikate und Dateien ----------------------------------------------
 
     CERT_ORDER = {"malicious": 0, "suspicious": 1, "info": 2, "ok": 3}
@@ -3209,6 +3267,7 @@ def make_handler(api, auth, is_tls=False):
         "/api/agents": api.agents,
         "/api/agents/conns": api.agent_conns,
         "/api/agents/setup": api.agents_setup,
+        "/api/netperf": api.netperf,
     }
     post_routes = {
         "/api/flags": api.set_flag,
@@ -3236,6 +3295,7 @@ def make_handler(api, auth, is_tls=False):
         "/api/agents": api.save_agents,
         "/api/agents/secret": api.agents_secret,
         "/api/agents/delete": api.agent_delete,
+        "/api/netperf/settings": api.save_netperf,
     }
     open_admin = {"username": "", "role": "admin", "must_change": False}
 
@@ -3540,6 +3600,7 @@ def main():
     ctxflags.migrate(conn)
     conn.executescript(osq.SCHEMA)
     osq.migrate(conn)
+    conn.executescript(netperf.SCHEMA)
     conn.close()
     migrate_settings(cfg)
 
@@ -3552,6 +3613,7 @@ def main():
     intel = ThreatIntel(cfg, connect)
     intel.start()
     ingestor.intel = intel
+    ingestor.netperf.intel = intel
     if ingestor.profiler:
         ingestor.profiler.intel = intel
     ingestor.start()
@@ -3570,6 +3632,8 @@ def main():
         api.detector.start()
     api.notifier = notify.Notifier(cfg, connect, api)
     api.notifier.start()
+    api.prober = netperf.Prober(cfg, connect, intel, api.netperf_devices)
+    api.prober.start()
     if cfg["reverse_dns"]:
         rdns.Resolver(cfg, connect).start()
     _DB_PATH[0] = cfg["db_path"]

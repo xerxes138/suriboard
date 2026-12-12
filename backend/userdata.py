@@ -32,6 +32,7 @@ import hashlib
 import json
 import logging
 import os
+import ipaddress
 import re
 import socket
 import sys
@@ -56,9 +57,10 @@ SECTION_LABELS = {
 }
 # Einstellungen, die im Browser geaendert werden und in data/settings.json liegen
 NOTIFY_KEYS = ("notify_url", "alert_notify", "anomaly_notify_min_severity", "report_weekly")
+NETPERF_KEYS = ("wan_down_mbit", "wan_up_mbit", "netperf_ping", "netperf_ping_targets", "netperf_ping_devices")
 SETTING_KEYS = ("eve_json", "fast_log", "alert_source", "https", "https_port", "http_redirect",
                 "rules_dir", "local_rules", "suricata_yaml", "rules_reload") + NOTIFY_KEYS + ("abusech_auth_key",
-                "osquery", "osquery_port", "osquery_retention_days")
+                "osquery", "osquery_port", "osquery_retention_days") + NETPERF_KEYS
 # Aenderungen an diesen Schluesseln brauchen einen Neustart (Server-Ports)
 HTTPS_KEYS = ("https", "https_port", "http_redirect", "osquery", "osquery_port")
 CONTENT_SECTIONS = ("device_names", "flags", "flag_rules", "fp_notes", "anomaly_mutes", "feeds")
@@ -212,6 +214,31 @@ def _clean_settings(s):
         out["osquery_port"] = p
     if "osquery_retention_days" in s:
         out["osquery_retention_days"] = max(1, min(int(s["osquery_retention_days"]), 90))
+    for k in ("wan_down_mbit", "wan_up_mbit"):
+        if k in s:
+            v = float(s[k] or 0)
+            if not 0 <= v <= 100000:
+                raise ValueError("%s: Bandbreite in Mbit/s zwischen 0 und 100000" % k)
+            out[k] = round(v, 3)
+    for k in ("netperf_ping", "netperf_ping_devices"):
+        if k in s:
+            out[k] = bool(s[k])
+    if "netperf_ping_targets" in s:
+        t = s["netperf_ping_targets"]
+        if isinstance(t, str):
+            t = [x for x in re.split(r"[\s,;]+", t) if x]
+        if not isinstance(t, list) or len(t) > 5:
+            raise ValueError("netperf_ping_targets: höchstens 5 IPv4-Adressen")
+        targets = []
+        for x in t:
+            try:
+                a = ipaddress.IPv4Address(str(x).strip())
+            except ValueError:
+                raise ValueError("Ping-Ziel ist keine IPv4-Adresse: %s" % x)
+            if not a.is_global:
+                raise ValueError("Ping-Ziel muss eine öffentliche Adresse sein: %s" % x)
+            targets.append(str(a))
+        out["netperf_ping_targets"] = targets
     return out
 
 

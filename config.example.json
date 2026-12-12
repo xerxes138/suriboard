@@ -21,5 +21,10 @@
   "abusech_auth_key": "",
   "osquery": false,
   "osquery_port": 8444,
-  "osquery_retention_days": 7
+  "osquery_retention_days": 7,
+  "wan_down_mbit": 3.8,
+  "wan_up_mbit": 2.5,
+  "netperf_ping": false,
+  "netperf_ping_targets": ["1.1.1.1", "9.9.9.9"],
+  "netperf_ping_devices": true
 }

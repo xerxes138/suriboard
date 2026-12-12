@@ -68,7 +68,7 @@
     { h: 168, label: "7 Tage" }, { h: 720, label: "30 Tage" },
   ];
   const REFRESH_MS = 30000;
-  const FRONTEND_VERSION = "1.16.1";
+  const FRONTEND_VERSION = "1.17.0";
 
   async function api(path, opts) {
     const r = await fetch(path, { credentials: "same-origin", ...(opts || {}) });
@@ -3965,6 +3965,693 @@ outputs:
     </div>`;
   }
 
+  // ------------------------------------------------------------------ Netzperformance
+
+  const NP_WINDOWS = [[300, "5 Min"], [900, "15 Min"], [3600, "1 Std"], [21600, "6 Std"], [86400, "24 Std"]];
+  const NP_MAX_DEVICES = 24;
+  const NP_MAX_PEERS = 14;
+  const nf1 = new Intl.NumberFormat(LANG === "en" ? "en-US" : "de-DE", { maximumFractionDigits: 1 });
+  const nf2 = new Intl.NumberFormat(LANG === "en" ? "en-US" : "de-DE", { maximumFractionDigits: 2 });
+  function fmtBps(b) {
+    if (b == null) return "–";
+    if (b < 1000) return Math.round(b) + " bit/s";
+    if (b < 1e6) return nf1.format(b / 1e3) + " kbit/s";
+    if (b < 1e9) return (b < 1e7 ? nf2 : nf1).format(b / 1e6) + " Mbit/s";
+    return nf1.format(b / 1e9) + " Gbit/s";
+  }
+  const fmtMs = (v) => (v == null ? "–" : nf1.format(v) + " ms");
+  const fmtPct1 = (v) => (v == null ? "–" : nf1.format(v) + " %");
+  const utilLevel = (p) => (p == null ? "none" : p >= 85 ? "bad" : p >= 60 ? "warn" : "ok");
+  const latLevel = (ms, warn, bad) => (ms == null ? "none" : ms >= bad ? "bad" : ms >= warn ? "warn" : "ok");
+
+  function npDevName(d) {
+    const l = d && d.label;
+    return (l && l.name) || (d && d.key) || "?";
+  }
+  function npPeerName(p) {
+    if (p.key === "ext") return T("Internet (ohne ASN-Daten)");
+    if (p.key === "__rest") return T("{n} weitere Netze", { n: p.count });
+    return p.name ? p.name : p.key;
+  }
+
+  // Texte zu den Engpass-Codes aus dem Backend
+  function hintText(h, devName) {
+    const dn = (k) => devName(k) || k;
+    switch (h.code) {
+      case "no_capacity": return [T("Bandbreite des Anschlusses nicht eingetragen"),
+        T("Ohne die Werte aus einem Speedtest lässt sich die Auslastung nicht berechnen. Unten unter „Einstellungen“ eintragen.")];
+      case "wan_down": case "wan_up": return [h.code === "wan_down" ? T("Download-Leitung ausgelastet") : T("Upload-Leitung ausgelastet"),
+        T("Im Mittel {u} der Bandbreite, in der Spitze {p}.", { u: fmtPct1(h.util), p: fmtPct1(h.peak) }) +
+        (h.minutes ? " " + T("{n} Minuten über 90 %.", { n: h.minutes }) : "") +
+        (h.dev ? " " + T("Größter Verbraucher: {d} mit {s} %.", { d: dn(h.dev), s: h.share }) : "")];
+      case "gw_latency": return [T("Verzögerung zum Router"),
+        T("Der Router antwortet im Mittel nach {ms} ({loss} Verlust). Im LAN sind 1–5 ms normal: die Ursache liegt im lokalen Netz (WLAN, überlasteter Router oder Switch).", { ms: fmtMs(h.ms), loss: fmtPct1(h.loss) })];
+      case "provider_latency": return [T("Verzögerung beim Provider"),
+        T("Bis zum ersten Router des Providers kommen {x} dazu ({ms} gesamt). Üblich sind 5–30 ms; deutlich mehr deutet auf eine überlastete Leitung oder einen Engpass beim Provider.", { x: fmtMs(h.extra), ms: fmtMs(h.ms) })];
+      case "inet_latency": return [T("Verzögerung im Internet"),
+        T("Hinter dem Provider kommen {x} dazu (Internet-Ziele im Mittel {ms}). Der Engpass liegt außerhalb deines Anschlusses.", { x: fmtMs(h.extra), ms: fmtMs(h.ms) })];
+      case "loss": return [T("Paketverlust"), T("{p} der Pings ins Internet gehen verloren.", { p: fmtPct1(h.loss) })];
+      case "bufferbloat": return [T("Latenz steigt unter Last (Bufferbloat)"),
+        T("Ohne Last {a}, bei ausgelasteter Leitung {b}. Der Router puffert zu viel, das stört Videocalls und Spiele. Abhilfe: Smart Queue Management (SQM, z. B. cake oder fq_codel) im Router, mit einer Grenze knapp unter der Anschlussbandbreite.", { a: fmtMs(h.base), b: fmtMs(h.load) })];
+      case "dev_latency": return [T("Schlechte Verbindung eines Geräts"),
+        T("{d}: {ms} bis zum Pi, {loss} Verlust. Häufig schwaches WLAN.", { d: dn(h.dev), ms: fmtMs(h.ms), loss: fmtPct1(h.loss) })];
+      case "dns_slow": return [T("Langsamer DNS-Server"),
+        T("{s} antwortet im Mittel nach {ms}. Jede neue Verbindung wartet auf diese Antwort.", { s: h.server, ms: fmtMs(h.ms) })];
+      case "sensor_drops": return [T("Sensor verliert Pakete"),
+        T("Suricata hat in der letzten Stunde {p} der Pakete verloren. Die Werte auf dieser Seite sind dann zu niedrig, und als IPS kann der Pi selbst zum Engpass werden.", { p: fmtPct1(h.pct) })];
+      case "cpu": return [T("Pi stark ausgelastet"),
+        T("CPU-Last {p} %. Läuft Suricata inline (IPS), bremst das den ganzen Verkehr.", { p: h.load })];
+      case "running": return [T("Laufende Verbindungen"),
+        T("Etwa {b} gehören zu Verbindungen, die noch laufen. Suricata meldet die Bytes einer Verbindung erst an ihrem Ende; sie sind in der Auslastung geschätzt enthalten, aber noch keinem Gerät zugeordnet.", { b: fmtBps(h.bps) })];
+      default: return [h.code, ""];
+    }
+  }
+
+  // Aus der API-Antwort das Modell fuer den Graphen bauen: Geraete links, Router, Leitung zum
+  // Provider, Zielnetze rechts. Kleine Geraete/Netze werden zu je einem Sammelknoten.
+  function buildNetModel(d) {
+    if (!d) return null;
+    const cap = d.capacity || {};
+    const devs = d.devices.filter((x) => x.wan_up + x.wan_down + x.lan_up + x.lan_down > 0);
+    const shownDevs = devs.slice(0, NP_MAX_DEVICES);
+    const restDevs = devs.slice(NP_MAX_DEVICES);
+    const peers = d.peers.slice(0, NP_MAX_PEERS);
+    const restPeers = d.peers.slice(NP_MAX_PEERS);
+    const ping = d.ping || {};
+    const devPing = ping.devices || {};
+    const hintsBy = {};
+    for (const h of d.hints) {
+      const k = h.seg === "dev" ? "dev:" + h.dev : h.seg;
+      if (!hintsBy[k] || h.level === "high") hintsBy[k] = h.level;
+    }
+    const nodes = [];
+    for (const x of shownDevs) {
+      nodes.push({ id: "dev:" + x.key, kind: "device", d: x, name: npDevName(x), down: x.down_bps, up: x.up_bps,
+        lan: x.lan_bps, util: cap.down_bps ? (100 * x.down_bps) / cap.down_bps : null, share: x.share_down,
+        ping: devPing[x.key] || null, warn: hintsBy["dev:" + x.key] });
+    }
+    if (restDevs.length) {
+      const sum = (k) => restDevs.reduce((s, x) => s + x[k], 0);
+      nodes.push({ id: "dev:__rest", kind: "device", rest: restDevs.length, name: T("{n} weitere Geräte", { n: restDevs.length }),
+        down: sum("down_bps"), up: sum("up_bps"), lan: sum("lan_bps"), d: { key: "__rest", wan_down: sum("wan_down"), wan_up: sum("wan_up") } });
+    }
+    const gwPing = (ping.targets || {}).gateway || null;
+    nodes.push({ id: "router", kind: "router", name: (d.gateway && d.gateway.name) || T("Router"), ip: d.gateway && d.gateway.ip,
+      ping: gwPing, lan: d.totals.lan_bps, warn: hintsBy.lan });
+    const prov = ping.provider || null;
+    nodes.push({ id: "provider", kind: "provider", name: prov ? (prov.name || prov.asn || T("Provider")) : T("Provider / Internet"),
+      ip: prov && prov.ip, asn: prov && prov.asn, ping: (ping.targets || {}).provider || null, warn: hintsBy.wan || hintsBy.inet });
+    for (const p of peers) nodes.push({ id: "peer:" + p.key, kind: "peer", p, name: npPeerName(p), down: p.down_bps, up: p.up_bps });
+    if (restPeers.length) {
+      const sum = (k) => restPeers.reduce((s, x) => s + x[k], 0);
+      const p = { key: "__rest", count: restPeers.length, down_bps: sum("down_bps"), up_bps: sum("up_bps"), devices: 0 };
+      nodes.push({ id: "peer:__rest", kind: "peer", p, rest: restPeers.length, name: npPeerName(p), down: p.down_bps, up: p.up_bps });
+    }
+    const shownDevKeys = new Set(shownDevs.map((x) => x.key));
+    const shownPeerKeys = new Set(peers.map((x) => x.key));
+    const edges = [];
+    for (const n of nodes) {
+      if (n.kind === "device") edges.push({ id: n.id + ">router", s: n.id, t: "router", down: n.down, up: n.up, kind: "lan" });
+      if (n.kind === "peer") edges.push({ id: "provider>" + n.id, s: "provider", t: n.id, down: n.down, up: n.up, kind: "inet" });
+    }
+    // LAN-interne Uebertragungen zwischen angezeigten Geraeten
+    const span = Math.max(60, d.now - d.since);
+    for (const x of shownDevs) for (const p of x.peers || []) {
+      const other = p.peer.slice(4);
+      if (!shownDevKeys.has(other) || other === x.key) continue;
+      edges.push({ id: "lan:" + x.key + ">" + other, s: "dev:" + x.key, t: "dev:" + other, bps: ((p.up + p.down) * 8) / span, kind: "lanlan" });
+    }
+    // Wer redet mit wem (fuer die Hervorhebung)
+    const pathOf = {};
+    const add = (a, b) => { (pathOf[a] = pathOf[a] || new Set()).add(b); };
+    for (const l of d.links) {
+      const dv = shownDevKeys.has(l.device) ? "dev:" + l.device : (restDevs.length ? "dev:__rest" : null);
+      const pr = shownPeerKeys.has(l.peer) ? "peer:" + l.peer : (restPeers.length ? "peer:__rest" : null);
+      if (!dv || !pr) continue;
+      add(dv, pr); add(pr, dv);
+    }
+    return {
+      nodes, edges, pathOf, cap,
+      wan: { ...d.wan, ping: ping.targets || {}, enabled: !!ping.enabled, warn: hintsBy.wan },
+      maxDev: Math.max(1, ...nodes.filter((n) => n.kind === "device").map((n) => n.down + n.up)),
+      maxPeer: Math.max(1, ...nodes.filter((n) => n.kind === "peer").map((n) => n.down + n.up)),
+    };
+  }
+
+  // Graph auf einem Canvas: feste Spalten statt Kraftlayout, damit die Leitung zum Provider
+  // in der Mitte liegt. Punkte auf den Kanten zeigen, wohin die Daten fliessen.
+  class NetGraph {
+    constructor(canvas, cb) {
+      this.cv = canvas; this.ctx = canvas.getContext("2d"); this.cb = cb;
+      this.model = null; this.pos = {}; this.hover = null; this.selected = null;
+      this.reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      this.t0 = performance.now();
+      this.setColors();
+      this.resize();
+      this.ro = new ResizeObserver(() => { this.resize(); this.place(); });
+      this.ro.observe(canvas);
+      this.onMove = (e) => this.move(e);
+      this.onClick = (e) => this.click(e);
+      this.onLeave = () => { this.hover = null; this.cv.style.cursor = "default"; };
+      canvas.addEventListener("mousemove", this.onMove);
+      canvas.addEventListener("click", this.onClick);
+      canvas.addEventListener("mouseleave", this.onLeave);
+      this.frame = this.frame.bind(this);
+      this.raf = requestAnimationFrame(this.frame);
+    }
+    destroy() {
+      cancelAnimationFrame(this.raf); this.ro.disconnect();
+      this.cv.removeEventListener("mousemove", this.onMove);
+      this.cv.removeEventListener("click", this.onClick);
+      this.cv.removeEventListener("mouseleave", this.onLeave);
+    }
+    setColors() {
+      const v = (n) => cssVar(n);
+      this.col = {
+        text: v("--text"), text2: v("--text-2"), muted: v("--muted"), surface: v("--surface"), surface2: v("--surface-2"),
+        edge: v("--axis"), device: v("--accent"), peer: v("--series-1"), router: v("--series-7"), provider: v("--series-4"),
+        ok: v("--good"), warn: v("--warning"), bad: v("--critical"), down: v("--accent"), up: v("--series-4"), lan: v("--series-7"),
+      };
+    }
+    resize() {
+      const r = this.cv.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+      this.w = r.width; this.h = r.height; this.dpr = dpr;
+      this.cv.width = Math.round(r.width * dpr); this.cv.height = Math.round(r.height * dpr);
+    }
+    setModel(m) { this.model = m; this.place(); }
+    select(id) { this.selected = id; }
+    wanted(m) {
+      // benoetigte Hoehe: so viele Zeilen wie die laengere Spalte
+      const nd = m.nodes.filter((n) => n.kind === "device").length, np = m.nodes.filter((n) => n.kind === "peer").length;
+      return Math.max(460, Math.max(nd, np) * 44 + 120);
+    }
+    place() {
+      const m = this.model;
+      if (!m || !this.w) return;
+      const W = this.w, H = this.h, narrow = W < 900;
+      this.narrow = narrow;
+      const xD = narrow ? 160 : 200, xX = W - (narrow ? 165 : 215);
+      const xR = xD + (xX - xD) * 0.17, xP = xD + (xX - xD) * 0.83;
+      const col = (list, x) => {
+        const top = 60, bottom = H - 50, step = list.length > 1 ? Math.min(54, (bottom - top) / (list.length - 1)) : 0;
+        const y0 = (top + bottom) / 2 - (step * (list.length - 1)) / 2;
+        list.forEach((n, i) => { this.pos[n.id] = { x, y: y0 + i * step }; });
+      };
+      col(m.nodes.filter((n) => n.kind === "device"), xD);
+      col(m.nodes.filter((n) => n.kind === "peer"), xX);
+      const cy = H / 2;
+      this.pos.router = { x: xR, y: cy }; this.pos.provider = { x: xP, y: cy };
+      this.pipe = { x0: xR + 26, x1: xP - 26, y: cy, h: 34 };
+    }
+    radius(n) {
+      const m = this.model;
+      if (n.kind === "router" || n.kind === "provider") return 22;
+      const max = n.kind === "device" ? m.maxDev : m.maxPeer;
+      return 5 + 11 * Math.sqrt((n.down + n.up) / max);
+    }
+    width(e) {
+      const m = this.model;
+      if (e.kind === "lanlan") return 1.2 + 4 * Math.sqrt(Math.min(1, e.bps / Math.max(1, m.maxDev)));
+      const max = e.kind === "lan" ? m.maxDev : m.maxPeer;
+      return 1 + 9 * Math.sqrt((e.down + e.up) / max);
+    }
+    // Kante als kubische Bezierkurve: Endpunkte und Kontrollpunkte
+    curve(e) {
+      const a = this.pos[e.s], b = this.pos[e.t];
+      if (!a || !b) return null;
+      if (e.kind === "lanlan") {
+        const dx = 40 + Math.abs(a.y - b.y) * 0.2;
+        return [a.x, a.y, a.x + dx, a.y, b.x + dx, b.y, b.x, b.y];
+      }
+      let ax = a.x, bx = b.x;
+      if (e.kind === "lan") bx = this.pipe.x0 - 26;
+      if (e.kind === "inet") ax = this.pipe.x1 + 26;
+      const mx = (ax + bx) / 2;
+      return [ax, a.y, mx, a.y, mx, b.y, bx, b.y];
+    }
+    static at(c, t) {
+      const u = 1 - t;
+      return [u * u * u * c[0] + 3 * u * u * t * c[2] + 3 * u * t * t * c[4] + t * t * t * c[6],
+        u * u * u * c[1] + 3 * u * u * t * c[3] + 3 * u * t * t * c[5] + t * t * t * c[7]];
+    }
+    hit(x, y) {
+      const m = this.model;
+      if (!m) return null;
+      for (const n of m.nodes) {
+        const p = this.pos[n.id];
+        if (!p) continue;
+        const r = Math.max(10, this.radius(n)) + 4;
+        if ((x - p.x) ** 2 + (y - p.y) ** 2 <= r * r) return n.id;
+        // Beschriftung anklickbar
+        if (n.kind === "device" && x < p.x && x > p.x - 200 && Math.abs(y - p.y) < 18) return n.id;
+        if (n.kind === "peer" && x > p.x && x < p.x + 220 && Math.abs(y - p.y) < 18) return n.id;
+      }
+      const pp = this.pipe;
+      if (pp && x >= pp.x0 && x <= pp.x1 && Math.abs(y - pp.y) <= pp.h / 2 + 30) return "wan";
+      return null;
+    }
+    move(e) {
+      const r = this.cv.getBoundingClientRect();
+      this.hover = this.hit(e.clientX - r.left, e.clientY - r.top);
+      this.cv.style.cursor = this.hover ? "pointer" : "default";
+    }
+    click(e) {
+      const r = this.cv.getBoundingClientRect();
+      const id = this.hit(e.clientX - r.left, e.clientY - r.top);
+      this.cb.onSelect(id === this.selected ? null : id);
+    }
+    // Knoten, die zur Auswahl/zum Hover gehoeren (Pfad Geraet -> Router -> Provider -> Ziele)
+    focus() {
+      const id = this.hover || this.selected, m = this.model;
+      if (!id || !m) return null;
+      const s = new Set([id]);
+      if (id === "wan" || id === "router" || id === "provider") return null;
+      s.add("router"); s.add("provider"); s.add("wan");
+      for (const x of m.pathOf[id] || []) s.add(x);
+      return s;
+    }
+    frame(now) {
+      this.raf = requestAnimationFrame(this.frame);
+      if (document.hidden) return;
+      this.draw((now - this.t0) / 1000);
+    }
+    draw(t) {
+      const c = this.ctx, m = this.model, col = this.col;
+      c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+      c.clearRect(0, 0, this.w, this.h);
+      if (!m) return;
+      const foc = this.focus();
+      const dim = (id) => foc && !foc.has(id);
+      // Kanten
+      for (const e of m.edges) {
+        const cv = this.curve(e);
+        if (!cv) continue;
+        const faded = foc && (dim(e.s) || dim(e.t));
+        c.globalAlpha = faded ? 0.12 : e.kind === "lanlan" ? 0.55 : 0.4;
+        c.strokeStyle = e.kind === "lanlan" ? col.lan : e.kind === "lan" ? col.device : col.peer;
+        c.lineWidth = this.width(e);
+        c.setLineDash(e.kind === "lanlan" ? [4, 4] : []);
+        c.beginPath(); c.moveTo(cv[0], cv[1]); c.bezierCurveTo(cv[2], cv[3], cv[4], cv[5], cv[6], cv[7]); c.stroke();
+        c.setLineDash([]);
+        if (!this.reduced && !faded) this.dots(cv, e, t);
+      }
+      c.globalAlpha = 1;
+      this.drawPipe(t, foc);
+      // Knoten
+      for (const n of m.nodes) {
+        const p = this.pos[n.id];
+        if (!p) continue;
+        c.globalAlpha = dim(n.id) ? 0.25 : 1;
+        const r = this.radius(n);
+        const sel = this.selected === n.id, hov = this.hover === n.id;
+        if (n.kind === "router" || n.kind === "provider") {
+          c.fillStyle = n.kind === "router" ? col.router : col.provider;
+          c.beginPath();
+          if (n.kind === "router") c.roundRect(p.x - r, p.y - r, 2 * r, 2 * r, 6); else c.arc(p.x, p.y, r, 0, 2 * Math.PI);
+          c.fill();
+          c.fillStyle = "#fff"; c.font = "600 15px system-ui, sans-serif"; c.textAlign = "center"; c.textBaseline = "middle";
+          c.fillText(n.kind === "router" ? "⌂" : "☁", p.x, p.y + 1);
+        } else {
+          c.fillStyle = n.kind === "device" ? col.device : col.peer;
+          if (n.rest) c.fillStyle = col.muted;
+          c.beginPath(); c.arc(p.x, p.y, r, 0, 2 * Math.PI); c.fill();
+        }
+        if (n.warn) {
+          c.strokeStyle = n.warn === "high" ? col.bad : col.warn; c.lineWidth = 2.5;
+          c.beginPath(); c.arc(p.x, p.y, r + 5, 0, 2 * Math.PI); c.stroke();
+        }
+        if (sel || hov) {
+          c.strokeStyle = col.text; c.lineWidth = 1.5;
+          c.beginPath(); c.arc(p.x, p.y, r + (n.warn ? 9 : 4), 0, 2 * Math.PI); c.stroke();
+        }
+        this.label(n, p, r);
+      }
+      c.globalAlpha = 1;
+    }
+    dots(cv, e, t) {
+      const c = this.ctx;
+      const lanes = e.kind === "lanlan" ? [[e.bps, 1, this.col.lan]]
+        : [[e.down, e.kind === "lan" ? -1 : 1, this.col.down], [e.up, e.kind === "lan" ? 1 : -1, this.col.up]];
+      for (const [bps, dir, color] of lanes) {
+        if (!bps || bps < 500) continue;
+        const n = Math.max(1, Math.min(7, Math.round(Math.log10(bps / 500) * 1.6)));
+        const speed = 0.12 + 0.06 * Math.min(5, Math.log10(bps / 500));
+        c.fillStyle = color;
+        for (let i = 0; i < n; i++) {
+          let u = (t * speed + i / n) % 1;
+          if (dir < 0) u = 1 - u;
+          const [x, y] = NetGraph.at(cv, u);
+          c.beginPath(); c.arc(x, y, 2.4, 0, 2 * Math.PI); c.fill();
+        }
+      }
+    }
+    drawPipe(t, foc) {
+      const c = this.ctx, m = this.model, col = this.col, p = this.pipe, w = m.wan;
+      if (!p) return;
+      const len = p.x1 - p.x0, lh = p.h / 2 - 2;
+      c.globalAlpha = 1;
+      const hl = this.selected === "wan" || this.hover === "wan";
+      // Rohr
+      c.fillStyle = col.surface2; c.strokeStyle = w.warn ? (w.warn === "high" ? col.bad : col.warn) : col.edge;
+      c.lineWidth = w.warn || hl ? 2.5 : 1.2;
+      c.beginPath(); c.roundRect(p.x0, p.y - p.h / 2, len, p.h, 8); c.fill(); c.stroke();
+      const lane = (y, util, bps, dir, color) => {
+        const frac = util == null ? (bps ? 0.04 : 0) : Math.min(1, util / 100);
+        const lvl = utilLevel(util);
+        c.fillStyle = hexAlpha(lvl === "bad" ? col.bad : lvl === "warn" ? col.warn : lvl === "ok" ? col.ok : color, 0.55);
+        const fw = Math.max(frac > 0 ? 3 : 0, len * frac - 4);
+        if (dir < 0) c.fillRect(p.x1 - 2 - fw, y, fw, lh); else c.fillRect(p.x0 + 2, y, fw, lh);
+        if (!this.reduced && bps > 500) {
+          const n = Math.max(2, Math.min(10, Math.round(Math.log10(bps / 500) * 2)));
+          const speed = 0.1 + 0.05 * Math.min(5, Math.log10(bps / 500));
+          c.fillStyle = color;
+          for (let i = 0; i < n; i++) {
+            let u = (t * speed + i / n) % 1;
+            if (dir < 0) u = 1 - u;
+            c.beginPath(); c.arc(p.x0 + 6 + u * (len - 12), y + lh / 2, 2.4, 0, 2 * Math.PI); c.fill();
+          }
+        }
+      };
+      lane(p.y - p.h / 2 + 2, w.util_down, w.est_down_bps, -1, col.down);
+      lane(p.y + 1, w.util_up, w.est_up_bps, 1, col.up);
+      c.strokeStyle = col.edge; c.lineWidth = 1;
+      c.beginPath(); c.moveTo(p.x0 + 4, p.y); c.lineTo(p.x1 - 4, p.y); c.stroke();
+      // Beschriftung
+      const cx = (p.x0 + p.x1) / 2;
+      c.textAlign = "center"; c.textBaseline = "alphabetic";
+      c.fillStyle = col.muted; c.font = "11px system-ui, sans-serif";
+      c.fillText(T("Internetanschluss"), cx, p.y - p.h / 2 - 40);
+      c.font = "600 12px system-ui, sans-serif"; c.fillStyle = col.text;
+      const capD = m.cap.down_bps, capU = m.cap.up_bps, est = w.estimated ? "≈ " : "";
+      c.fillText("↓ " + est + fmtBps(w.est_down_bps) + (capD ? " / " + fmtBps(capD) + " · " + fmtPct1(w.util_down) : ""), cx, p.y - p.h / 2 - 22);
+      c.font = "11px system-ui, sans-serif"; c.fillStyle = col.muted;
+      if (w.peak_down_bps) c.fillText(T("Spitze {x}", { x: fmtBps(w.peak_down_bps) }) + (capD ? " · " + fmtPct1(w.peak_util_down) : ""), cx, p.y - p.h / 2 - 8);
+      c.font = "600 12px system-ui, sans-serif"; c.fillStyle = col.text;
+      c.fillText("↑ " + est + fmtBps(w.est_up_bps) + (capU ? " / " + fmtBps(capU) + " · " + fmtPct1(w.util_up) : ""), cx, p.y + p.h / 2 + 16);
+      c.font = "11px system-ui, sans-serif"; c.fillStyle = col.muted;
+      if (w.peak_up_bps) c.fillText(T("Spitze {x}", { x: fmtBps(w.peak_up_bps) }) + (capU ? " · " + fmtPct1(w.peak_util_up) : ""), cx, p.y + p.h / 2 + 30);
+      const inet = Object.entries(w.ping).filter(([k, v]) => k.startsWith("inet:") && v && v.avg != null).map(([, v]) => v);
+      if (inet.length) {
+        const avg = inet.reduce((s, v) => s + v.avg, 0) / inet.length;
+        const loss = Math.max(...inet.map((v) => v.loss));
+        c.fillStyle = loss > 2 ? col.bad : col.text2;
+        c.fillText(T("Internet {ms} · Verlust {p}", { ms: fmtMs(avg), p: fmtPct1(loss) }), cx, p.y + p.h / 2 + 46);
+      }
+    }
+    label(n, p, r) {
+      const c = this.ctx, col = this.col;
+      const line = (txt, x, y, font, color, align) => {
+        c.font = font; c.fillStyle = color; c.textAlign = align; c.fillText(txt, x, y);
+      };
+      c.textBaseline = "middle";
+      const nw = this.narrow, small = nw ? "10px system-ui, sans-serif" : "11px system-ui, sans-serif";
+      const rate = "↓ " + fmtBps(n.down) + (nw ? " ↑ " : "  ↑ ") + fmtBps(n.up);
+      if (n.kind === "device") {
+        const x = p.x - r - 8;
+        line(trunc(n.name, nw ? 18 : 26), x, p.y - 12, "600 12px system-ui, sans-serif", col.text, "right");
+        line(rate, x, p.y + 2, small, col.text2, "right");
+        const extra = [];
+        if (n.util != null && n.down) extra.push(T("{p} der Leitung", { p: fmtPct1(n.util) }));
+        else if (n.share) extra.push(T("{p} des Downloads", { p: fmtPct1(n.share) }));
+        if (n.ping && n.ping.avg != null) extra.push("⏱ " + fmtMs(n.ping.avg) + (n.ping.loss ? " · " + fmtPct1(n.ping.loss) : ""));
+        if (extra.length) line(extra.join(" · "), x, p.y + 15, small, n.warn ? col.warn : col.muted, "right");
+      } else if (n.kind === "peer") {
+        const x = p.x + r + 8;
+        line(trunc(n.name, nw ? 18 : 24), x, p.y - 7, "600 12px system-ui, sans-serif", col.text, "left");
+        const meta = [rate];
+        if (n.p.cc && !nw) meta.push(n.p.cc);
+        line(meta.join(" · "), x, p.y + 8, small, col.text2, "left");
+      } else {
+        const x = p.x;
+        c.textBaseline = "alphabetic";
+        let y = p.y + r + 18;
+        line(trunc(n.name, 22), x, y, "600 12px system-ui, sans-serif", col.text, "center");
+        if (n.ip) { y += 14; line(n.ip, x, y, "11px system-ui, sans-serif", col.muted, "center"); }
+        if (n.asn) { y += 14; line(n.asn, x, y, "11px system-ui, sans-serif", col.muted, "center"); }
+        if (n.ping && n.ping.avg != null) {
+          y += 14;
+          line("⏱ " + fmtMs(n.ping.avg) + (n.ping.loss ? " · " + fmtPct1(n.ping.loss) : ""), x, y, "11px system-ui, sans-serif", n.warn ? col.warn : col.text2, "center");
+        }
+        if (n.kind === "router" && n.lan) { y += 14; line(T("LAN {x}", { x: fmtBps(n.lan) }), x, y, "11px system-ui, sans-serif", col.text2, "center"); }
+      }
+    }
+  }
+
+  function NetSide({ data, model, sel, onClose, onSel }) {
+    if (!data || !model) return html`<div class="live-side card"><div class="empty">lädt …</div></div>`;
+    const devName = (k) => { const d = data.devices.find((x) => x.key === k); return d ? npDevName(d) : k; };
+    const ping = data.ping || {};
+    const pw = data.ping_window || {};
+    const node = sel && model.nodes.find((n) => n.id === sel);
+    const head = (kind, title, sub) => html`<div class="card-head"><div>
+        <div class="cat">${kind}</div><h2 class="live-title">${title}</h2>${sub && html`<div class="mono cat">${sub}</div>`}</div>
+        <button class="icon-btn" title="schließen" onClick=${onClose}>✕</button></div>`;
+    const latRow = (label, s, warn, bad) => html`<tr><td>${label}</td>
+      <td class=${"np-" + latLevel(s && s.avg, warn, bad)}>${s ? fmtMs(s.avg) : "–"}</td>
+      <td>${s && s.loss != null ? fmtPct1(s.loss) : "–"}</td><td class="mono cat">${(s && s.ip) || ""}</td></tr>`;
+    const latency = html`<div class="np-block"><b>Latenz</b>
+      ${!ping.enabled ? html`<div class="cat">Aktive Messung (Ping) ist aus. Gemessen wird nur die Antwortzeit der DNS-Server.</div>` : html`
+        ${ping.mode === "tcp" && html`<div class="cat">ICMP ist für den Dienst nicht erlaubt; gemessen wird die Zeit für den TCP-Verbindungsaufbau. Provider-Router und Geräte lassen sich so nicht messen.</div>`}
+        <table class="np-table"><thead><tr><th></th><th>Ø</th><th>Verlust</th><th></th></tr></thead><tbody>
+          ${latRow("Router", pw.gateway || (ping.targets || {}).gateway, 10, 30)}
+          ${latRow("Provider", pw.provider || (ping.targets || {}).provider, 40, 80)}
+          ${Object.entries(pw).filter(([k]) => k.startsWith("inet:")).map(([k, v]) => html`<${React.Fragment} key=${k}>${latRow(k.slice(5), v, 60, 120)}</${React.Fragment}>`)}
+        </tbody></table>`}
+      ${data.dns.length > 0 && html`<table class="np-table"><thead><tr><th>DNS-Server</th><th>Ø</th><th>max</th><th>Anfragen</th></tr></thead><tbody>
+        ${data.dns.map((x) => html`<tr key=${x.server}><td><span class="mono">${x.server}</span>${x.name ? html` <span class="cat">${x.name}</span>` : null}</td>
+          <td class=${"np-" + latLevel(x.avg, 80, 150)}>${fmtMs(x.avg)}</td><td>${fmtMs(x.max)}</td><td>${fmtNum(x.n)}</td></tr>`)}</tbody></table>`}
+    </div>`;
+    if (!node && sel !== "wan") {
+      return html`<div class="live-side card">
+        <h2>Engpässe</h2>
+        ${data.hints.length === 0 && html`<div class="okmsg">Keine Engpässe erkannt.</div>`}
+        <div class="np-hints">${data.hints.map((h, i) => {
+          const [title, text] = hintText(h, devName);
+          return html`<div key=${i} class=${"np-hint " + h.level} onClick=${() => h.seg === "dev" ? onSel("dev:" + h.dev) : h.seg === "wan" || h.seg === "inet" ? onSel("wan") : null}>
+            <b>${h.level === "info" ? "ℹ" : "⚠"} ${title}</b><div class="cat">${text}</div></div>`;
+        })}</div>
+        ${latency}
+        <div class="cat np-foot">Knoten oder Leitung anklicken für Details.</div>
+      </div>`;
+    }
+    if (sel === "wan" || (node && node.kind === "provider")) {
+      const w = data.wan, cap = data.capacity;
+      return html`<div class="live-side card">
+        ${head("Internetanschluss", node ? node.name : T("Leitung zum Provider"), node && node.ip)}
+        <table class="np-table"><thead><tr><th></th><th>Download</th><th>Upload</th></tr></thead><tbody>
+          <tr><td>Ø Fenster</td><td>${fmtBps(w.down_bps)}</td><td>${fmtBps(w.up_bps)}</td></tr>
+          ${w.estimated && html`<tr><td>inkl. laufender</td><td>≈ ${fmtBps(w.est_down_bps)}</td><td>≈ ${fmtBps(w.est_up_bps)}</td></tr>`}
+          <tr><td>Spitze (1 Min)</td><td>${fmtBps(w.peak_down_bps)}</td><td>${fmtBps(w.peak_up_bps)}</td></tr>
+          <tr><td>Bandbreite</td><td>${fmtBps(cap.down_bps)}</td><td>${fmtBps(cap.up_bps)}</td></tr>
+          <tr><td>Auslastung</td><td class=${"np-" + utilLevel(w.util_down)}>${fmtPct1(w.util_down)}</td><td class=${"np-" + utilLevel(w.util_up)}>${fmtPct1(w.util_up)}</td></tr>
+          <tr><td>Auslastung Spitze</td><td class=${"np-" + utilLevel(w.peak_util_down)}>${fmtPct1(w.peak_util_down)}</td><td class=${"np-" + utilLevel(w.peak_util_up)}>${fmtPct1(w.peak_util_up)}</td></tr>
+        </tbody></table>
+        ${w.sensor_bps != null && html`<div class="cat">Laut Sensor insgesamt (alle Richtungen, auch LAN): ${fmtBps(w.sensor_bps)}</div>`}
+        ${w.saturated_minutes ? html`<div class="cat">${T("{n} Minuten mit mehr als 90 % Auslastung.", { n: w.saturated_minutes })}</div>` : null}
+        ${latency}
+        ${ping.hops && ping.hops.length > 0 && html`<div class="np-block"><b>Weg ins Internet</b>
+          <table class="np-table"><tbody>${ping.hops.map((h) => html`<tr key=${h.ttl}><td>${h.ttl}</td><td class="mono">${h.ip || "*"}</td><td>${fmtMs(h.ms)}</td></tr>`)}</tbody></table></div>`}
+      </div>`;
+    }
+    if (node.kind === "router") {
+      return html`<div class="live-side card">
+        ${head("Router", node.name, node.ip)}
+        <div class="cat">LAN-interner Verkehr: ${fmtBps(data.totals.lan_bps)} · ${fmtBytes(data.totals.lan)}</div>
+        ${data.totals.mcast > 0 && html`<div class="cat">Multicast/Broadcast: ${fmtBytes(data.totals.mcast)}</div>`}
+        ${latency}
+        ${data.sensor && html`<div class="np-block"><b>Sensor (dieser Pi)</b>
+          <div class="cat">Paketverlust letzte Stunde: ${fmtPct1(data.sensor.drop_pct)}${data.sensor.load != null ? " · " + T("CPU-Last {p} %", { p: Math.round(data.sensor.load * 100) }) : ""}${data.sensor.gaps ? " · " + T("{n} TCP-Lücken", { n: fmtNum(data.sensor.gaps) }) : ""}</div></div>`}
+      </div>`;
+    }
+    if (node.kind === "device") {
+      const d = node.d;
+      const links = data.links.filter((l) => (node.rest ? !model.nodes.some((n) => n.id === "dev:" + l.device) : l.device === d.key))
+        .sort((a, b) => b.down + b.up - (a.down + a.up)).slice(0, 12);
+      const peerName = (k) => { const p = data.peers.find((x) => x.key === k); return p ? npPeerName(p) : k; };
+      return html`<div class="live-side card">
+        ${head(node.rest ? "Sammelknoten" : "Lokales Gerät", node.name, d.label && [d.label.ips && d.label.ips.join(", "), d.label.mac].filter(Boolean).join(" · "))}
+        ${d.label && d.label.vendor && html`<div class="cat">${d.label.vendor}</div>`}
+        <table class="np-table"><thead><tr><th></th><th>Download</th><th>Upload</th></tr></thead><tbody>
+          <tr><td>Internet Ø</td><td>${fmtBps(node.down)}</td><td>${fmtBps(node.up)}</td></tr>
+          <tr><td>Volumen</td><td>${fmtBytes(d.wan_down)}</td><td>${fmtBytes(d.wan_up)}</td></tr>
+          ${!node.rest && html`<tr><td>Anteil</td><td>${fmtPct1(d.share_down)}</td><td>${fmtPct1(d.share_up)}</td></tr>`}
+          ${data.capacity.down_bps && html`<tr><td>der Leitung</td><td>${fmtPct1((100 * node.down) / data.capacity.down_bps)}</td><td>${data.capacity.up_bps ? fmtPct1((100 * node.up) / data.capacity.up_bps) : "–"}</td></tr>`}
+        </tbody></table>
+        ${node.ping && html`<div class="cat">Ping zum Gerät: Ø ${fmtMs(node.ping.avg)} · max ${fmtMs(node.ping.max)} · Verlust ${fmtPct1(node.ping.loss)}</div>`}
+        ${node.lan > 0 && html`<div class="cat">LAN-intern: ${fmtBps(node.lan)}</div>`}
+        <div class="np-block"><b>Wohin</b>
+          <table class="np-table"><tbody>${links.map((l, i) => html`<tr key=${i}><td>${trunc(peerName(l.peer), 30)}</td>
+            <td>↓ ${fmtBytes(l.down)}</td><td>↑ ${fmtBytes(l.up)}</td></tr>`)}</tbody></table>
+          ${(d.peers || []).length > 0 && html`<table class="np-table"><thead><tr><th>Im LAN</th><th></th><th></th></tr></thead><tbody>
+            ${d.peers.map((p) => html`<tr key=${p.peer}><td>${(p.label && p.label.name) || p.peer.slice(4)}</td><td>→ ${fmtBytes(p.up)}</td><td>← ${fmtBytes(p.down)}</td></tr>`)}</tbody></table>`}
+        </div>
+      </div>`;
+    }
+    // Zielnetz
+    const p = node.p;
+    const users = data.links.filter((l) => (node.rest ? !model.nodes.some((n) => n.id === "peer:" + l.peer) : l.peer === p.key))
+      .sort((a, b) => b.down + b.up - (a.down + a.up)).slice(0, 12);
+    return html`<div class="live-side card">
+      ${head(node.rest ? "Sammelknoten" : "Zielnetz", node.name, [p.key !== "__rest" && p.key !== "ext" ? p.key : null, p.cc].filter(Boolean).join(" · "))}
+      <table class="np-table"><thead><tr><th></th><th>Download</th><th>Upload</th></tr></thead><tbody>
+        <tr><td>Ø Fenster</td><td>${fmtBps(p.down_bps)}</td><td>${fmtBps(p.up_bps)}</td></tr>
+        ${!node.rest && html`<tr><td>Volumen</td><td>${fmtBytes(p.down)}</td><td>${fmtBytes(p.up)}</td></tr>`}
+      </tbody></table>
+      <div class="np-block"><b>Geräte</b>
+        <table class="np-table"><tbody>${users.map((l, i) => html`<tr key=${i}><td>${trunc(devName(l.device), 30)}</td>
+          <td>↓ ${fmtBytes(l.down)}</td><td>↑ ${fmtBytes(l.up)}</td></tr>`)}</tbody></table></div>
+    </div>`;
+  }
+
+  function NetCharts({ data, theme }) {
+    const tput = useMemo(() => {
+      if (!data || !data.series.length) return null;
+      const labels = data.series.map((s) => s.t);
+      const cd = data.capacity.down_bps, cu = data.capacity.up_bps;
+      const ds = [
+        { label: T("Download"), data: data.series.map((s) => s.down), borderColor: cssVar("--accent"), backgroundColor: hexAlpha(cssVar("--accent"), 0.15), fill: true },
+        { label: T("Upload"), data: data.series.map((s) => s.up), borderColor: cssVar("--series-4"), backgroundColor: hexAlpha(cssVar("--series-4"), 0.15), fill: true },
+        { label: T("Sensor gesamt"), data: data.series.map((s) => s.sensor), borderColor: cssVar("--muted"), borderDash: [2, 3], fill: false, spanGaps: true },
+      ];
+      if (cd) ds.push({ label: T("Bandbreite ↓"), data: labels.map(() => cd), borderColor: cssVar("--critical"), borderDash: [6, 4], fill: false });
+      if (cu) ds.push({ label: T("Bandbreite ↑"), data: labels.map(() => cu), borderColor: cssVar("--serious"), borderDash: [6, 4], fill: false });
+      for (const d of ds) Object.assign(d, { borderWidth: 1.5, pointRadius: 0, pointHoverRadius: 3, tension: 0.2 });
+      const opts = baseOptions(false, fmtBps, labels, data.window > 21600);
+      opts.plugins.tooltip.filter = (item) => item.raw != null;
+      return { type: "line", data: { labels, datasets: ds }, options: opts, legend: ds.map((d) => ({ name: d.label, color: d.borderColor })) };
+    }, [data, theme]);
+    const lat = useMemo(() => {
+      if (!data || !data.series.length) return null;
+      const labels = data.series.map((s) => s.t);
+      const keys = [["gateway", "Router", "--series-7"], ["provider", "Provider", "--series-4"], ["inet", "Internet", "--accent"], ["dns", "DNS", "--series-2"]];
+      const ds = keys.filter(([k]) => data.series.some((s) => s[k] != null)).map(([k, l, c]) => ({
+        label: T(l), data: data.series.map((s) => (s[k] == null ? null : s[k])), borderColor: cssVar(c), backgroundColor: cssVar(c),
+        borderWidth: 1.5, pointRadius: 0, pointHoverRadius: 3, tension: 0.2, spanGaps: true, fill: false,
+      }));
+      if (!ds.length) return null;
+      const opts = baseOptions(false, fmtMs, labels, data.window > 21600);
+      opts.plugins.tooltip.filter = (item) => item.raw != null;
+      return { type: "line", data: { labels, datasets: ds }, options: opts, legend: ds.map((d) => ({ name: d.label, color: d.borderColor })) };
+    }, [data, theme]);
+    return html`<div class="grid cols-2 mb">
+      <div class="card"><h2>Durchsatz ins Internet</h2>
+        <div class="sub">Zugeordnete Verbindungen je ${data ? Math.round(data.bucket / 60) : "–"} Min, dazu der Gesamtdurchsatz laut Sensor und die Bandbreite des Anschlusses</div>
+        ${tput ? html`<${ChartView} config=${tput} height=${220} /><${Legend} items=${tput.legend} />` : html`<div class="empty" style=${{ height: 220 }}>keine Daten</div>`}</div>
+      <div class="card"><h2>Latenz</h2>
+        <div class="sub">Ping zu Router, Provider und Internet (wenn eingeschaltet), Antwortzeit der DNS-Server</div>
+        ${lat ? html`<${ChartView} config=${lat} height=${220} /><${Legend} items=${lat.legend} />` : html`<div class="empty" style=${{ height: 220 }}>Noch keine Messwerte.</div>`}</div>
+    </div>`;
+  }
+
+  function NetSettings({ settings, onSaved }) {
+    const isAdmin = React.useContext(AdminCtx);
+    const [f, setF] = useState(null);
+    const [msg, setMsg] = useState(null);
+    useEffect(() => {
+      if (settings && !f) setF({ ...settings, netperf_ping_targets: (settings.netperf_ping_targets || []).join(", ") });
+    }, [settings]);
+    if (!f) return null;
+    const set = (k) => (e) => setF({ ...f, [k]: e.target.type === "checkbox" ? e.target.checked : e.target.value });
+    const save = async () => {
+      setMsg(null);
+      try {
+        await postJson("/api/netperf/settings", { ...f, wan_down_mbit: Number(String(f.wan_down_mbit).replace(",", ".")) || 0,
+          wan_up_mbit: Number(String(f.wan_up_mbit).replace(",", ".")) || 0 });
+        setMsg({ ok: true, text: T("Gespeichert.") });
+        onSaved();
+      } catch (e) { setMsg({ ok: false, text: e.message }); }
+    };
+    return html`<div class="card">
+      <h2>Einstellungen</h2>
+      <div class="sub">Bandbreite laut Speedtest, damit die Auslastung berechnet werden kann. Die aktive Messung schickt alle 10 Sekunden einen Ping an Router, Provider und die Internet-Ziele sowie alle 30 Sekunden an die aktiven Geräte.</div>
+      <div class="np-form">
+        <label>Download (Mbit/s) <input type="text" inputmode="decimal" value=${f.wan_down_mbit} disabled=${!isAdmin} onInput=${set("wan_down_mbit")} /></label>
+        <label>Upload (Mbit/s) <input type="text" inputmode="decimal" value=${f.wan_up_mbit} disabled=${!isAdmin} onInput=${set("wan_up_mbit")} /></label>
+        <label class="np-check"><input type="checkbox" checked=${!!f.netperf_ping} disabled=${!isAdmin} onChange=${set("netperf_ping")} /> Latenz aktiv messen (Ping)</label>
+        <label class="np-check"><input type="checkbox" checked=${!!f.netperf_ping_devices} disabled=${!isAdmin || !f.netperf_ping} onChange=${set("netperf_ping_devices")} /> auch lokale Geräte anpingen</label>
+        <label>Internet-Ziele <input type="text" value=${f.netperf_ping_targets} disabled=${!isAdmin || !f.netperf_ping} onInput=${set("netperf_ping_targets")} placeholder="1.1.1.1, 9.9.9.9" /></label>
+      </div>
+      ${isAdmin ? html`<div class="actions"><button class="btn primary" onClick=${save}>Speichern</button>
+        ${msg && html`<span class=${msg.ok ? "check ok" : "err-inline"}>${msg.text}</span>`}</div>`
+        : html`<div class="cat">Nur Administratoren können das ändern.</div>`}
+    </div>`;
+  }
+
+  function NetPerfPage({ theme }) {
+    const read = (k, d) => { try { return localStorage.getItem(k) || d; } catch (e) { return d; } };
+    const [win, setWin] = useState(Number(read("np_window", "900")));
+    const [data, setData] = useState(null);
+    const [error, setError] = useState(null);
+    const [sel, setSel] = useState(null);
+    const [reload, setReload] = useState(0);
+    const canvas = useRef(null);
+    const graph = useRef(null);
+    const model = useMemo(() => buildNetModel(data), [data]);
+    useEffect(() => { try { localStorage.setItem("np_window", win); } catch (e) {} }, [win]);
+    useEffect(() => {
+      const g = new NetGraph(canvas.current, { onSelect: setSel });
+      graph.current = g;
+      return () => { g.destroy(); graph.current = null; };
+    }, []);
+    useEffect(() => { if (graph.current) graph.current.setColors(); }, [theme]);
+    useEffect(() => { if (graph.current) graph.current.select(sel); }, [sel]);
+    useEffect(() => {
+      const g = graph.current;
+      if (!g || !model) return;
+      canvas.current.style.height = g.wanted(model) + "px";
+      g.resize();
+      g.setModel(model);
+    }, [model]);
+    useEffect(() => {
+      let alive = true, timer = null;
+      const poll = async () => {
+        if (!document.hidden) {
+          try {
+            const d = await api(`/api/netperf?window=${win}`);
+            if (alive) { setData(d); setError(null); }
+          } catch (e) { if (alive) setError(e.message); }
+        }
+        if (alive) timer = setTimeout(poll, win <= 3600 ? 10000 : 60000);
+      };
+      poll();
+      return () => { alive = false; clearTimeout(timer); };
+    }, [win, reload]);
+    const w = data && data.wan;
+    return html`<div>
+      <div class="card live-bar">
+        <b>Netzperformance</b>
+        <div class="seg">${NP_WINDOWS.map(([v, l]) => html`<button key=${v} class=${win === v ? "active" : ""} onClick=${() => setWin(v)}>${l}</button>`)}</div>
+        <div class="spacer"></div>
+        ${w && html`<div class="live-stats">
+          <span>↓ <b>${(w.estimated ? "≈ " : "") + fmtBps(w.est_down_bps)}</b>${w.util_down != null ? html` <span class=${"np-" + utilLevel(w.util_down)}>${fmtPct1(w.util_down)}</span>` : null}</span>
+          <span>↑ <b>${(w.estimated ? "≈ " : "") + fmtBps(w.est_up_bps)}</b>${w.util_up != null ? html` <span class=${"np-" + utilLevel(w.util_up)}>${fmtPct1(w.util_up)}</span>` : null}</span>
+          <span><b>${data.devices.length}</b> Geräte</span>
+          ${data.hints.filter((h) => h.level !== "info").length > 0 && html`<span class="live-stat-alert"><b>⚠ ${data.hints.filter((h) => h.level !== "info").length}</b> ${data.hints.filter((h) => h.level !== "info").length === 1 ? "Engpass" : "Engpässe"}</span>`}
+          <span class="cat">${fmtDateTime(data.now)}</span></div>`}
+      </div>
+      <div class="live-layout">
+        <div class="card live-graph">
+          ${error && html`<div class="err">${error}</div>`}
+          <canvas ref=${canvas} class="np-canvas"></canvas>
+          ${data && !data.devices.length && html`<div class="live-empty np-empty">Im gewählten Zeitraum keine beendeten Verbindungen. Suricata meldet die Bytes einer Verbindung erst an ihrem Ende; ein längerer Zeitraum zeigt mehr.</div>`}
+          <div class="live-legend">
+            <span><i class="lg device"></i>Gerät</span>
+            <span><i class="lg np-router"></i>Router</span>
+            <span><i class="lg np-provider"></i>Provider</span>
+            <span><i class="lg popular"></i>Zielnetz (AS)</span>
+            <span><i class="lg np-down"></i>Download</span>
+            <span><i class="lg np-up"></i>Upload</span>
+            <span><i class="lg dash"></i>im LAN</span>
+            <span><i class="lg ring"></i>Engpass</span>
+          </div>
+        </div>
+        <${NetSide} data=${data} model=${model} sel=${sel} onClose=${() => setSel(null)} onSel=${setSel} />
+      </div>
+      <div class="np-charts"><${NetCharts} data=${data} theme=${theme} /></div>
+      <${NetSettings} settings=${data && data.settings} onSaved=${() => setReload((x) => x + 1)} />
+    </div>`;
+  }
+
   // ------------------------------------------------------------------ App
 
   function App() {
@@ -4027,6 +4714,7 @@ outputs:
       ["alerts", "Alerts", summary && summary.alerts_open],
       ["signatures", "Signaturen", summary && summary.new_signatures],
       ["live", "Live"],
+      ["netperf", "Netzperformance"],
       ["devices", "Geräte"],
       ["agents", "Agents"],
       ["fingerprints", "Fingerprints", summary && summary.fp_hits],
@@ -4087,6 +4775,7 @@ outputs:
         ${tab === "alerts" && html`<${AlertsPage} hours=${hours} tick=${tick} refresh=${refresh} filter=${filter} setFilter=${setFilter} />`}
         ${tab === "signatures" && html`<${SignaturesPage} hours=${hours} tick=${tick} refresh=${refresh} goAlerts=${goAlerts} />`}
         ${tab === "live" && html`<${LivePage} theme=${theme} goAlerts=${goAlerts} />`}
+        ${tab === "netperf" && html`<${NetPerfPage} theme=${theme} />`}
         ${tab === "devices" && html`<${DevicesPage} tick=${tick} goAlerts=${goAlerts} />`}
         ${tab === "agents" && html`<${AgentsPage} tick=${tick} />`}
         ${tab === "anomalies" && html`<${AnomaliesPage} tick=${tick} refresh=${refresh} isAdmin=${isAdmin} />`}

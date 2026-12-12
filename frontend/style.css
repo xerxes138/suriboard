@@ -548,3 +548,31 @@ tr.agent-detail > td { background: var(--surface-2); padding: 10px 12px 14px; }
 .agent-steps li { margin-bottom: 12px; line-height: 1.5; }
 .agent-steps pre { white-space: pre; font-size: 12px; }
 .agent-secret { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 4px; }
+
+/* ---------- Netzperformance ---------- */
+.np-canvas { display: block; width: 100%; height: 460px; }
+.np-charts { margin-top: 16px; }
+.np-empty { top: 16px; }
+.lg.np-router { background: var(--series-7); border-radius: 2px; }
+.lg.np-provider { background: var(--series-4); }
+.lg.np-down { background: var(--accent); width: 6px; height: 6px; }
+.lg.np-up { background: var(--series-4); width: 6px; height: 6px; }
+.np-ok { color: var(--good); }
+.np-warn { color: var(--serious); font-weight: 600; }
+.np-bad { color: var(--critical); font-weight: 600; }
+.np-block { margin-top: 14px; }
+.np-block > b { display: block; margin-bottom: 4px; }
+.np-table { width: 100%; border-collapse: collapse; font-size: 12px; margin: 4px 0 6px; }
+.np-table th { text-align: left; font-weight: 500; color: var(--muted); padding: 2px 4px; }
+.np-table td { padding: 3px 4px; border-top: 1px solid var(--grid); }
+.np-hints { display: flex; flex-direction: column; gap: 8px; margin: 8px 0; }
+.np-hint { border-left: 3px solid var(--warning); background: var(--surface-2); padding: 6px 10px; border-radius: 4px; cursor: pointer; }
+.np-hint.high { border-left-color: var(--critical); }
+.np-hint.info { border-left-color: var(--axis); cursor: default; }
+.np-hint .cat { margin-top: 2px; }
+.np-foot { margin-top: 12px; }
+.np-form { display: flex; flex-wrap: wrap; gap: 10px 20px; align-items: center; margin: 8px 0; }
+.np-form label { display: inline-flex; gap: 8px; align-items: center; color: var(--text-2); }
+.np-form input[type=text] { border: 1px solid var(--border); background: var(--surface-2); border-radius: 6px; padding: 5px 9px; width: 90px; }
+.np-form label:last-child input[type=text] { width: 200px; }
+.np-table td + td { white-space: nowrap; }
