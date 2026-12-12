@@ -37,6 +37,7 @@ import threatintel
 from threatintel import ThreatIntel, is_global, norm_domain, FP_TYPES, RE_MD5, RE_JA4, RE_JA4S
 from live import LiveTracker, addr_kind
 import netperf
+import search
 import auth as authmod
 from auth import Auth, AuthError
 import tls
@@ -2861,6 +2862,14 @@ class Api:
             "hours": hours,
         }
 
+    # --- Suche -------------------------------------------------------------------
+
+    def search(self, q):
+        return search.search_db(self, q.get("q", [""])[0])
+
+    def search_eve(self, q):
+        return search.search_eve(self, q.get("q", [""])[0])
+
     # --- Netzperformance ----------------------------------------------------------
 
     def netperf(self, q):
@@ -3268,6 +3277,8 @@ def make_handler(api, auth, is_tls=False):
         "/api/agents/conns": api.agent_conns,
         "/api/agents/setup": api.agents_setup,
         "/api/netperf": api.netperf,
+        "/api/search": api.search,
+        "/api/search/eve": api.search_eve,
     }
     post_routes = {
         "/api/flags": api.set_flag,
@@ -3579,6 +3590,7 @@ def migrate_settings(cfg):
 
 
 def main():
+    search.setup(norm_mac=norm_mac, parse_eve_ts=parse_eve_ts, compact_rep=compact_rep, fp_type_for=fp_type_for)
     ap = argparse.ArgumentParser(description="Suricata Dashboard")
     ap.add_argument("--config", default=os.path.join(ROOT_DIR, "config.json"))
     ap.add_argument("--port", type=int)

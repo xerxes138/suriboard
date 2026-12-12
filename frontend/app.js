@@ -396,7 +396,7 @@
 
   function Endpoint({ ip, port, onIp }) {
     if (!ip) return html`<span class="mono">–</span>`;
-    return html`<span class="mono endpoint">${onIp ? html`<button class="link mono" title="Alerts dieser IP anzeigen" onClick=${() => onIp(ip)}>${ip}</button>` : ip}${port != null ? html`<span class="port">:${port}</span>` : ""}<${CopyButton} text=${ip} title=${"IP " + ip + " kopieren"} /><${DevName} ip=${ip} /></span>`;
+    return html`<span class="mono endpoint">${onIp ? html`<button class="link mono" title="Alerts dieser IP anzeigen" onClick=${() => onIp(ip)}>${ip}</button>` : ip}${port != null ? html`<span class="port">:${port}</span>` : ""}<${CopyButton} text=${ip} title=${"IP " + ip + " kopieren"} /><${SearchLink} q=${ip} /><${DevName} ip=${ip} /></span>`;
   }
 
   // ------------------------------------------------------------------ Reputation
@@ -2053,28 +2053,10 @@ outputs:
     nrd: "Neue Domains", oui: "MAC-Hersteller" };
   const CAT_LABEL = { malicious: "bösartig", suspicious: "auffällig", doh: "DoH-Resolver" };
 
-  function LookupCard() {
-    const [q, setQ] = useState("");
-    const [res, setRes] = useState(null);
-    const [err, setErr] = useState(null);
-    const [busy, setBusy] = useState(false);
-    const run = async (e) => {
-      e && e.preventDefault();
-      if (!q.trim()) return;
-      setBusy(true); setErr(null);
-      try { setRes(await api("/api/intel/lookup?q=" + encodeURIComponent(q.trim()))); }
-      catch (x) { setErr(x.message); setRes(null); }
-      setBusy(false);
-    };
+  // Ergebnis einer Reputationspruefung (Threat-Feeds-Seite und Suche)
+  function LookupResult({ res }) {
     const d = res && res.domain;
-    return html`<div class="card mb">
-      <h2>Reputation prüfen</h2>
-      <div class="sub">IP-Adresse, Domain, JA3/JA4-Fingerprint, Zertifikat (SHA1), Datei-Hash (SHA256) oder MAC-Adresse gegen alle geladenen Feeds und die gesehenen Daten prüfen</div>
-      <form class="filters" onSubmit=${run}>
-        <input type="text" class="mono lookup-input" placeholder="z. B. 13.107.4.50, windowsupdate.com oder t13d1516h2_8daaf6152771_02713d6af862" value=${q} onInput=${(e) => setQ(e.target.value)} />
-        <button class="btn primary" disabled=${busy}>${busy ? "prüfe …" : "Prüfen"}</button>
-      </form>
-      ${err && html`<div class="err">${err}</div>`}
+    return html`<div>
       ${res && res.type === "ip" && html`<div>
         <${RepDetail} a=${res.ip} />
         <div class="cat" style=${{ marginTop: 6 }}>${res.alerts ? fmtNum(res.alerts) + " Alerts mit dieser IP in der Datenbank, zuletzt " + fmtAgo(res.last_alert) : "Keine Alerts mit dieser IP in der Datenbank."}</div>
@@ -2117,6 +2099,31 @@ outputs:
           ${res.ips.map((r) => html`<div key=${r.ip} class="example"><span class="mono">${r.ip}</span> <${RepBadge} r=${r} withName /></div>`)}</div>`
           : html`<div class="cat">Diese Domain wurde im Netz noch nicht gesehen.</div>`}
       </div>`}
+    </div>`;
+  }
+
+  function LookupCard() {
+    const [q, setQ] = useState("");
+    const [res, setRes] = useState(null);
+    const [err, setErr] = useState(null);
+    const [busy, setBusy] = useState(false);
+    const run = async (e) => {
+      e && e.preventDefault();
+      if (!q.trim()) return;
+      setBusy(true); setErr(null);
+      try { setRes(await api("/api/intel/lookup?q=" + encodeURIComponent(q.trim()))); }
+      catch (x) { setErr(x.message); setRes(null); }
+      setBusy(false);
+    };
+    return html`<div class="card mb">
+      <h2>Reputation prüfen</h2>
+      <div class="sub">IP-Adresse, Domain, JA3/JA4-Fingerprint, Zertifikat (SHA1), Datei-Hash (SHA256) oder MAC-Adresse gegen alle geladenen Feeds und die gesehenen Daten prüfen</div>
+      <form class="filters" onSubmit=${run}>
+        <input type="text" class="mono lookup-input" placeholder="z. B. 13.107.4.50, windowsupdate.com oder t13d1516h2_8daaf6152771_02713d6af862" value=${q} onInput=${(e) => setQ(e.target.value)} />
+        <button class="btn primary" disabled=${busy}>${busy ? "prüfe …" : "Prüfen"}</button>
+      </form>
+      ${err && html`<div class="err">${err}</div>`}
+      ${res && html`<${LookupResult} res=${res} />`}
     </div>`;
   }
 
@@ -2795,7 +2802,7 @@ outputs:
           <thead><tr><th>Gerät</th><th>Gegenstelle</th><th>Abstand</th><th class="num">Verbindungen</th><th>Zeitraum</th></tr></thead>
           <tbody>${data.items.map((b) => html`<tr key=${b.dev + b.peer + b.port} class=${b.rep && ["known", "popular"].includes(b.rep.verdict) ? "harmless" : ""}>
             <td><${DevLabel} device=${b.device} dev=${b.dev} /></td>
-            <td><span class="mono">${b.peer}</span> <span class="cat">${b.port}</span> <${RepBadge} r=${b.rep} withName />
+            <td><span class="mono">${b.peer}</span><${SearchLink} q=${b.peer} /> <span class="cat">${b.port}</span> <${RepBadge} r=${b.rep} withName />
               ${b.rep && b.rep.asn && html`<div class="cat">${b.rep.asn}</div>`}</td>
             <td class="nowrap">${T("alle {x}", { x: fmtInterval(b.interval) })} <span class="cat">± ${LANG === "en" ? b.jitter : String(b.jitter).replace(".", ",")} s</span>
               <div class="cat">${T("{p} % regelmäßig", { p: Math.round(b.regular * 100) })}</div></td>
@@ -2862,7 +2869,7 @@ outputs:
             ${r.dns_bypass.map((x) => html`<div key=${x.dev + x.item} class="example"><b>${devName(x)}</b> <span class="mono">${x.item}</span>
               <span class="cat">${T("{n} Verbindungen", { n: fmtNum(x.count) })} · ${T("zuerst {x}", { x: fmtDateTime(x.first_seen) })}</span></div>`)}<//>
           <${Section} title="Regelmäßige Verbindungen" sub="zu Gegenstellen, die kein bekannter Dienst sind" items=${r.beacons} empty="Keine auffälligen regelmäßigen Verbindungen.">
-            ${r.beacons.slice(0, 15).map((b) => html`<div key=${b.dev + b.peer + b.port} class="example"><b>${devName(b)}</b> → <span class="mono">${b.name || b.peer}</span>
+            ${r.beacons.slice(0, 15).map((b) => html`<div key=${b.dev + b.peer + b.port} class="example"><b>${devName(b)}</b> → <span class="mono">${b.name || b.peer}</span><${SearchLink} q=${b.peer} />
               <span class="cat">${b.port} · ${T("alle {x}", { x: fmtInterval(b.interval) })} · ${fmtNum(b.n)}×</span></div>`)}<//>
         </div>
         <${Section} title="Datenvolumen pro Gerät" items=${r.volume}>
@@ -4652,6 +4659,169 @@ outputs:
     </div>`;
   }
 
+  // ------------------------------------------------------------------ Suche
+
+  // Von ueberall aus eine Suche starten (Dashboard hoert auf das Event)
+  const searchFor = (q) => window.dispatchEvent(new CustomEvent("dashboard-search", { detail: String(q) }));
+  function SearchLink({ q, title }) {
+    if (!q) return null;
+    return html`<button class="copy search-link" title=${title || T("„{x}“ suchen", { x: q })} onClick=${(e) => { e.stopPropagation(); searchFor(q); }}>⌕</button>`;
+  }
+
+  const SEARCH_TYPES = {
+    ip: "IP-Adresse", mac: "MAC-Adresse", port: "Port", number: "Port oder SID", hash: "Hash",
+    fingerprint: "TLS-Fingerprint", domain: "Domain", text: "Text",
+  };
+  const TALKER_KINDS = {
+    src_ip: "als Absender", dest_ip: "als Ziel", dns: "DNS-Anfragen", tls_sni: "TLS (SNI)", http_host: "HTTP-Host",
+    dest_port: "Verbindungen zu diesem Port",
+  };
+  const SEEN_KINDS = { domain: "Domain", port: "Port ins Internet", lan_port: "Port im LAN", in_port: "eingehender Port", country: "Land", app: "Protokoll" };
+
+  function SearchSection({ title, n, children, sub }) {
+    return html`<div class="card mb">
+      <h2>${title} ${n != null ? html`<span class="cat">${n}</span>` : null}</h2>
+      ${sub && html`<div class="sub">${sub}</div>`}
+      ${children}
+    </div>`;
+  }
+
+  function Spark({ days }) {
+    if (!days || days.length < 2) return null;
+    return html`<${Sparkline} values=${days.map((d) => d.n)} />`;
+  }
+
+  function SearchEve({ q, auto }) {
+    const [res, setRes] = useState(null);
+    const [err, setErr] = useState(null);
+    const [busy, setBusy] = useState(false);
+    const [show, setShow] = useState(30);
+    const run = async () => {
+      setBusy(true); setErr(null); setShow(30);
+      try { setRes(await api("/api/search/eve?q=" + encodeURIComponent(q))); } catch (e) { setErr(e.message); setRes(null); }
+      setBusy(false);
+    };
+    useEffect(() => { setRes(null); setErr(null); if (auto) run(); }, [q]);
+    const notes = res ? res.notes : [];
+    return html`<${SearchSection} title="Rohdaten aus eve.json" n=${res ? res.found : null}
+        sub="Die einzelnen Events von Suricata. Gelesen werden die Stunden, in denen der Begriff laut Datenbank vorkam (ohne Treffer dort der neueste Teil der Datei).">
+      ${!res && !busy && html`<button class="btn" onClick=${run}>eve.json durchsuchen</button>`}
+      ${busy && html`<div class="empty">durchsuche eve.json …</div>`}
+      ${err && html`<div class="err">${err}</div>`}
+      ${res && html`<div>
+        <div class="cat">${T("{b} gelesen", { b: fmtBytes(res.bytes_read) })}${res.hours.length ? " · " + T("{n} Stunden mit Treffern in der Datenbank, zuletzt {t}", { n: res.hours.length, t: fmtDateTime(res.hours[0]) }) : ""}
+          ${notes.includes("tail") ? " · " + T("Ohne Treffer in der Datenbank: nur der neueste Teil der aktuellen Datei.") : ""}
+          ${notes.includes("rotated") ? " · " + T("Ältere Teile sind rotiert oder gelöscht.") : ""}
+          ${notes.includes("budget") || notes.includes("time") ? " · " + T("Abgebrochen nach der Höchstmenge; ältere Stunden fehlen.") : ""}
+          ${notes.filter((x) => x.startsWith("error:")).map((x) => " · " + x.slice(6))}</div>
+        ${Object.keys(res.types).length > 0 && html`<div class="search-types">${Object.entries(res.types).map(([k, n]) => html`<span key=${k}><span class=${"ev-type t-" + k}>${k}</span> ${fmtNum(n)}</span>`)}</div>`}
+        ${res.devices.length > 0 && html`<div class="search-row"><b>Beteiligte lokale Geräte:</b> ${res.devices.map((d) => html`<span key=${d.ip} class="search-chip">
+          <span class="mono">${d.ip}</span> <${DevName} ip=${d.ip} /><${SearchLink} q=${d.ip} /></span>`)}</div>`}
+        ${res.connections.length > 0 && html`<div class="table-wrap"><table>
+          <thead><tr><th>Von</th><th>Nach</th><th>Protokoll</th><th class="num">Flows</th><th class="num">gesendet</th><th class="num">empfangen</th><th>Zeitraum</th></tr></thead>
+          <tbody>${res.connections.map((c, i) => html`<tr key=${i}>
+            <td><span class="mono">${c.src_ip}</span><${SearchLink} q=${c.src_ip} /> <${DevName} ip=${c.src_ip} />${c.src_ports > 1 ? html`<div class="cat">${T("{n} verschiedene Quellports", { n: c.src_ports })}</div>` : null}</td>
+            <td><span class="mono">${c.dest_ip}</span><${SearchLink} q=${c.dest_ip} /> <${DevName} ip=${c.dest_ip} /></td>
+            <td class="mono">${c.proto}/${c.dest_port}${c.app_proto && c.app_proto !== "failed" ? " " + c.app_proto : ""}</td>
+            <td class="num">${fmtNum(c.flows)}</td><td class="num">${fmtBytes(c.bytes_out)}</td><td class="num">${fmtBytes(c.bytes_in)}</td>
+            <td class="nowrap cat">${fmtTime(c.first, true)} – ${fmtTime(c.last, true)}</td></tr>`)}</tbody></table></div>`}
+        <${EventList} title="Events" sub=${res.found > res.events.length ? T("die neuesten {n} von {m}", { n: res.events.length, m: fmtNum(res.found) }) : null}
+          events=${res.events.slice(0, show)} alertTs=${res.events.length ? res.events[0]._ts : 0} empty="Keine Events gefunden." />
+        ${res.events.length > show && html`<button class="btn" onClick=${() => setShow(show + 100)}>${T("{n} weitere anzeigen", { n: Math.min(100, res.events.length - show) })}</button>`}
+      </div>`}
+    <//>`;
+  }
+
+  function SearchPage({ query, goAlerts, goTab }) {
+    const [q, setQ] = useState(query || "");
+    const [res, setRes] = useState(null);
+    const [err, setErr] = useState(null);
+    const [busy, setBusy] = useState(false);
+    useEffect(() => { setQ(query || ""); }, [query]);
+    useEffect(() => {
+      if (!query) return;
+      let alive = true;
+      setBusy(true); setErr(null);
+      api("/api/search?q=" + encodeURIComponent(query))
+        .then((r) => alive && setRes(r))
+        .catch((e) => alive && (setErr(e.message), setRes(null)))
+        .finally(() => alive && setBusy(false));
+      return () => { alive = false; };
+    }, [query]);
+    const submit = (e) => { e.preventDefault(); if (q.trim()) searchFor(q.trim()); };
+    const S = (res && res.sections) || {};
+    const devName = (x) => (x.device && x.device.name) || x.dev;
+    const empty = res && !Object.keys(S).some((k) => (Array.isArray(S[k]) ? S[k].length : S[k] && S[k].count)) && !res.lookup;
+    return html`<div>
+      <div class="card mb">
+        <h2>Suche</h2>
+        <div class="sub">Durchsucht alles, was das Dashboard gespeichert hat: IP-Adressen, Domains, MAC-Adressen, Ports (z. B. udp/19300), SIDs, Hashes und Fingerprints, Geräte-, Signatur- und Programmnamen. Danach auf Wunsch die Rohdaten in eve.json.</div>
+        <form class="filters" onSubmit=${submit}>
+          <input type="search" class="mono lookup-input" value=${q} placeholder="z. B. 104.29.146.236, example.org, udp/19300 oder 2013028" onInput=${(e) => setQ(e.target.value)} autofocus />
+          <button class="btn primary" disabled=${busy}>${busy ? "suche …" : "Suchen"}</button>
+        </form>
+        ${err && html`<div class="err">${err}</div>`}
+        ${res && html`<div class="cat">${T("Erkannt als: {x}", { x: tr(SEARCH_TYPES[res.type] || res.type) })}</div>`}
+      </div>
+      ${res && html`<div>
+        ${empty && html`<div class="card mb"><div class="empty">In der Datenbank nichts gefunden.</div></div>`}
+        ${res.lookup && html`<${SearchSection} title="Bewertung"><${LookupResult} res=${res.lookup} /><//>`}
+        ${S.devices && S.devices.length > 0 && html`<${SearchSection} title="Lokales Gerät" n=${S.devices.length}>
+          ${S.devices.map((d) => html`<div key=${d.dev} class="example"><b>${d.name || d.dev}</b>
+            <span class="mono cat">${[d.ips && d.ips.join(", "), d.mac].filter(Boolean).join(" · ")}</span>${d.vendor ? html` <span class="cat">${d.vendor}</span>` : null}
+            ${(d.ips || []).slice(0, 1).map((ip) => html`<${SearchLink} key=${ip} q=${ip} />`)}</div>`)}
+          <div class="actions"><button class="btn" onClick=${() => goTab("devices")}>Geräte →</button>
+            <button class="btn" onClick=${() => goTab("anomalies")}>Verhaltensprofil (Anomalien) →</button></div><//>`}
+        ${S.traffic && html`<${SearchSection} title="Verkehr" sub="Aus den stündlichen Zählern (so lange wie retention_days)">
+          <div class="table-wrap"><table><thead><tr><th>Art</th><th></th><th class="num">Anzahl</th><th class="num">Bytes</th><th>zuerst</th><th>zuletzt</th><th>14 Tage</th></tr></thead>
+            <tbody>${S.traffic.map((t, i) => html`<tr key=${i}><td>${tr(TALKER_KINDS[t.kind] || t.kind)}</td><td class="mono">${t.key}</td>
+              <td class="num">${fmtNum(t.count)}</td><td class="num">${t.bytes != null ? fmtBytes(t.bytes) : "–"}</td>
+              <td class="nowrap cat">${fmtDateTime(t.first)}</td><td class="nowrap cat">${fmtDateTime(t.last)}</td><td><${Spark} days=${t.days} /></td></tr>`)}</tbody></table></div><//>`}
+        ${S.beacons && html`<${SearchSection} title="Regelmäßige Verbindungen" n=${S.beacons.length}>
+          <div class="table-wrap"><table><thead><tr><th>Gerät</th><th>Gegenstelle</th><th>Abstand</th><th class="num">Verbindungen</th><th>Zeitraum</th></tr></thead>
+            <tbody>${S.beacons.map((b) => html`<tr key=${b.dev + b.peer + b.port}>
+              <td><${DevLabel} device=${b.device} dev=${b.dev} /></td>
+              <td><span class="mono">${b.peer}</span><${SearchLink} q=${b.peer} /> <span class="cat">${b.port}</span> <${RepBadge} r=${b.rep} withName />${b.rep && b.rep.asn ? html`<div class="cat">${b.rep.asn}</div>` : null}</td>
+              <td class="nowrap">${T("alle {x}", { x: fmtInterval(b.interval) })} <span class="cat">± ${b.jitter} s</span></td>
+              <td class="num">${fmtNum(b.n)}</td><td class="nowrap cat">${fmtTime(b.first_seen, true)} – ${fmtTime(b.last_seen, true)}</td></tr>`)}</tbody></table></div><//>`}
+        ${S.seen && html`<${SearchSection} title="Im Verhaltensprofil" n=${S.seen.length} sub="Welche Geräte das schon genutzt haben (Domains, Ports, Länder)">
+          <div class="table-wrap"><table><thead><tr><th>Gerät</th><th>Art</th><th></th><th class="num">Anzahl</th><th>zuerst</th><th>zuletzt</th></tr></thead>
+            <tbody>${S.seen.map((x, i) => html`<tr key=${i}><td><${DevLabel} device=${x.device} dev=${x.dev} /></td><td>${tr(SEEN_KINDS[x.kind] || x.kind)}</td>
+              <td class="mono">${x.item}</td><td class="num">${fmtNum(x.count)}</td><td class="nowrap cat">${fmtDateTime(x.first_seen)}</td><td class="nowrap cat">${fmtDateTime(x.last_seen)}</td></tr>`)}</tbody></table></div><//>`}
+        ${S.alerts && html`<${SearchSection} title="Alerts" n=${S.alerts.count}>
+          ${!S.alerts.count ? html`<div class="cat">Keine Alerts.</div>` : html`<div class="table-wrap"><table>
+            <thead><tr><th>Zeit</th><th>Schwere</th><th>Signatur</th><th>Quelle</th><th>Ziel</th></tr></thead>
+            <tbody>${S.alerts.items.map((a) => html`<tr key=${a.id}><td class="nowrap">${fmtDateTime(a.ts)}</td><td><${Severity} s=${a.severity} /></td>
+              <td>${a.signature} <span class="cat">SID ${a.sid}</span></td>
+              <td><${Endpoint} ip=${a.src_ip} port=${a.src_port} /></td><td><${Endpoint} ip=${a.dest_ip} port=${a.dest_port} /></td></tr>`)}</tbody></table></div>
+            ${res.type === "ip" && html`<div class="actions"><button class="btn" onClick=${() => goAlerts({ ip: res.value })}>Alle Alerts dieser IP →</button></div>`}`}<//>`}
+        ${S.signatures && S.signatures.length > 0 && html`<${SearchSection} title="Signaturen" n=${S.signatures.length}>
+          ${S.signatures.map((x) => html`<div key=${x.gid + ":" + x.sid} class="example"><b>${x.signature}</b>
+            <span class="cat">SID ${x.sid} · ${T("{n}× gesamt", { n: fmtNum(x.total) })} · ${T("zuletzt {x}", { x: fmtDateTime(x.last_seen) })}${x.flag ? " · " + tr("harmlos") : ""}</span>
+            <button class="link" onClick=${() => goAlerts({ sid: x.sid })}>Alerts →</button></div>`)}<//>`}
+        ${S.anomalies && html`<${SearchSection} title="Anomalien" n=${S.anomalies.length}>
+          ${S.anomalies.map((a) => html`<div key=${a.id} class="example"><${SevBadge} s=${a.severity} /> <b>${a.title || a.item}</b>
+            <span class="cat">${devName(a)} · ${fmtDateTime(a.ts)} · ${a.status === "open" ? tr("offen") : tr("erledigt")}</span></div>`)}
+          <div class="actions"><button class="btn" onClick=${() => goTab("anomalies")}>Anomalien →</button></div><//>`}
+        ${S.names && S.names.length > 0 && html`<${SearchSection} title="Namen" n=${S.names.length} sub="Aus DNS-Antworten, TLS-SNI und HTTP-Host">
+          ${S.names.map((x, i) => html`<div key=${i} class="example">${x.ip ? html`<span class="mono">${x.ip}</span><${SearchLink} q=${x.ip} /> ` : null}<span class="mono">${x.name}</span>
+            <span class="cat">${x.source} · ${fmtNum(x.count)}× · ${fmtDateTime(x.first_seen)} – ${fmtDateTime(x.last_seen)}</span></div>`)}<//>`}
+        ${S.agents && html`<${SearchSection} title="Programme (osquery-Agents)" n=${S.agents.length}>
+          <div class="table-wrap"><table><thead><tr><th>Rechner</th><th>Programm</th><th>Verbindung</th><th>zuletzt</th></tr></thead>
+            <tbody>${S.agents.map((x, i) => html`<tr key=${i}><td>${x.hostname}</td><td><b>${x.process}</b><div class="cat mono">${x.path}</div></td>
+              <td class="mono">${x.local_addr} → ${x.remote_addr}:${x.remote_port}</td><td class="nowrap cat">${fmtDateTime(x.last_seen)}</td></tr>`)}</tbody></table></div><//>`}
+        ${S.certs && html`<${SearchSection} title="TLS-Zertifikate" n=${S.certs.length}>
+          ${S.certs.map((x) => html`<div key=${x.fp} class="example"><span class="mono">${x.sni || x.server}</span> <span class="cat">${x.subject} · ${x.issuer} · ${T("zuletzt {x}", { x: fmtDateTime(x.last_seen) })}</span></div>`)}<//>`}
+        ${S.files && html`<${SearchSection} title="Übertragene Dateien" n=${S.files.length}>
+          ${S.files.map((f, i) => html`<div key=${i} class="example"><span class="mono">${f.filename || "–"}</span> <span class="cat">${f.host || f.peer} → ${f.local_ip} · ${fmtBytes(f.size)} · ${fmtDateTime(f.last_seen)}</span></div>`)}<//>`}
+        ${S.fingerprints && html`<${SearchSection} title="TLS-Fingerprints" n=${S.fingerprints.length}>
+          ${S.fingerprints.map((x, i) => html`<div key=${i} class="example"><span class="badge allowed fp-type">${x.type}</span> <span class="mono fp">${x.fp}</span>
+            <span class="cat">${x.ip || x.server} · ${fmtNum(x.count)}× · ${T("zuletzt {x}", { x: fmtDateTime(x.last_seen) })}</span></div>`)}<//>`}
+        ${res.eve && html`<${SearchEve} key=${res.q} q=${res.q} auto=${["ip", "domain", "port", "number", "mac"].includes(res.type)} />`}
+      </div>`}
+    </div>`;
+  }
+
   // ------------------------------------------------------------------ App
 
   function App() {
@@ -4682,6 +4852,8 @@ outputs:
     const [hours, setHours] = useState(Number(read("hours", "24")));
     const [tick, setTick] = useState(0);
     const [filter, setFilter] = useState({});
+    const [searchQ, setSearchQ] = useState("");
+    const [headQ, setHeadQ] = useState("");
     const [theme, setTheme] = useState(document.documentElement.dataset.theme || "auto");
     const refresh = useCallback(() => setTick((t) => t + 1), []);
     const { data: summary } = useApi("/api/summary?hours=24", [tick]);
@@ -4691,6 +4863,11 @@ outputs:
     const devCtx = useMemo(() => ({ names: devNames || {}, reload: () => setDevTick((t) => t + 1) }), [devNames]);
 
     useEffect(() => { const t = setInterval(refresh, REFRESH_MS); return () => clearInterval(t); }, []);
+    useEffect(() => {
+      const h = (e) => { setSearchQ(e.detail); setTabRaw("search"); window.scrollTo(0, 0); };
+      window.addEventListener("dashboard-search", h);
+      return () => window.removeEventListener("dashboard-search", h);
+    }, []);
     useEffect(() => { try { localStorage.setItem("tab", tab); localStorage.setItem("hours", hours); } catch (e) {} }, [tab, hours]);
     useEffect(() => {
       const mq = window.matchMedia("(prefers-color-scheme: dark)");
@@ -4738,6 +4915,10 @@ outputs:
           </button>`)}</nav>
         <div class="spacer"></div>
         <div class="tools">
+          <form class="head-search" onSubmit=${(e) => { e.preventDefault(); if (headQ.trim()) { searchFor(headQ.trim()); setHeadQ(""); } }}>
+            <input type="search" value=${headQ} placeholder="Suchen: IP, Domain, Port …" title="Alles durchsuchen: IP, Domain, MAC, Port, SID, Hash, Name"
+              onInput=${(e) => setHeadQ(e.target.value)} />
+          </form>
           ${["overview", "alerts", "signatures", "fingerprints"].includes(tab) && html`<div class="seg">${RANGES.map((r) => html`
             <button key=${r.h} class=${hours === r.h ? "active" : ""} onClick=${() => setHours(r.h)}>${r.label}</button>`)}</div>`}
           <button class="icon-btn" title="Aktualisieren" onClick=${refresh}>⟳</button>
@@ -4776,6 +4957,7 @@ outputs:
         ${tab === "signatures" && html`<${SignaturesPage} hours=${hours} tick=${tick} refresh=${refresh} goAlerts=${goAlerts} />`}
         ${tab === "live" && html`<${LivePage} theme=${theme} goAlerts=${goAlerts} />`}
         ${tab === "netperf" && html`<${NetPerfPage} theme=${theme} />`}
+        ${tab === "search" && html`<${SearchPage} query=${searchQ} goAlerts=${goAlerts} goTab=${(t) => { setTab(t); window.scrollTo(0, 0); }} />`}
         ${tab === "devices" && html`<${DevicesPage} tick=${tick} goAlerts=${goAlerts} />`}
         ${tab === "agents" && html`<${AgentsPage} tick=${tick} />`}
         ${tab === "anomalies" && html`<${AnomaliesPage} tick=${tick} refresh=${refresh} isAdmin=${isAdmin} />`}

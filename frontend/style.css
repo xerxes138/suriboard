@@ -576,3 +576,11 @@ tr.agent-detail > td { background: var(--surface-2); padding: 10px 12px 14px; }
 .np-form input[type=text] { border: 1px solid var(--border); background: var(--surface-2); border-radius: 6px; padding: 5px 9px; width: 90px; }
 .np-form label:last-child input[type=text] { width: 200px; }
 .np-table td + td { white-space: nowrap; }
+
+/* ---------- Suche ---------- */
+.head-search input { border: 1px solid var(--border); background: var(--surface-2); border-radius: 6px; padding: 5px 9px; width: 210px; color: var(--text); }
+.search-link { font-size: 14px; line-height: 1; }
+.search-types { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 8px 0; font-size: 12px; }
+.search-row { margin: 8px 0; }
+.search-chip { display: inline-flex; align-items: center; gap: 4px; margin-right: 12px; }
+@media (max-width: 700px) { .head-search input { width: 140px; } }

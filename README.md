@@ -64,6 +64,7 @@ A lightweight web dashboard for Suricata (IPS/IDS) on a Raspberry Pi, similar in
   - **Search** for IP, name, MAC, domain or network operator: matches get a ring, Enter selects the first one.
   - **Pause and rewind:** while paused, a slider steps back through the last 5 minutes the view was open.
   - Filters: only connections with alerts, show/hide LAN-internal connections, multicast/broadcast and DNS, group domains on/off. The header shows a small graph of the events per second.
+- **Search („Suchen“, field at the top right):** one search over everything the dashboard has stored. It recognises IP addresses, domains, MAC addresses, ports (`udp/19300`, `19300`), SIDs, hashes/fingerprints and free text (device, signature, certificate, file and program names) and shows per topic what is known: rating, local device, traffic over time, regular connections, devices that used a domain or port (behaviour profiles), alerts, anomalies, host names, certificates, files, fingerprints and the programs behind a connection (osquery). Below that it reads the raw events from `eve.json`: only the hours in which the term was seen according to the database (at most 128 MB and 10 s per search), or the newest 64 MB if there are none, with a summary of the connections and the local devices involved. The ⌕ icon next to IP addresses (alerts, report, beaconing) starts a search directly.
 - **Network performance („Netzperformance“):** how much data flows where, how fast the line answers and where the bottleneck is, as a graph like the live view: devices on the left, the router, the line to the provider in the middle, the destination networks on the right. See [Network performance](#network-performance).
 - **Devices („Geräte“):** your own names for local devices. They appear in alerts, top lists, alert details and the live view, where a device can also be named directly in the detail panel.
   - If the **MAC address** is known, the name is tied to it. It survives a new IP from DHCP and applies to all of the device's addresses, including IPv6. Without a MAC the name is tied to the IP.
@@ -542,6 +543,7 @@ backend/notify.py           notifications (ntfy/webhook): alerts, weekly report
 backend/ctxflags.py         harmless marks with context (signature only for certain peers)
 backend/rdns.py             names of local devices via reverse DNS
 backend/rules.py            own blocking rules: build, read/write local.rules, check suricata.yaml, reload
+backend/search.py           general search over the database and targeted reading of eve.json
 backend/netperf.py          network performance: traffic per device/network, DNS latency, optional ping
 backend/osq.py              osquery TLS endpoints (enroll, config, log), agent data, matching with alerts
 frontend/index.html         entry point
@@ -579,6 +581,7 @@ All calls except `POST /api/login` need the session cookie (otherwise `401`). Mo
 `GET /api/fingerprints?hours=24` · `POST /api/fingerprints/note {"type":"ja4","fp":"t13d…","label":"Home Assistant","harmless":true}` · `GET /api/intel/lookup?q=<IP|domain|JA3|JA4|cert SHA1|file SHA256|MAC>`
 `GET /api/sensor?hours=24` · `GET /api/certs?hours=24` · `GET /api/files?hours=24&limit=100&offset=0` · `GET /api/beacons?hours=24` · `GET /api/report?days=7`
 `GET /api/notify` · `POST /api/notify {"notify_url":"…","alert_notify":"off|malicious|suspicious","anomaly_notify_min_severity":"medium","report_weekly":true}` · `POST /api/notify/test {"notify_url":"…"}` · `POST /api/notify/report {"days":7}` · `POST /api/intel/authkey {"key":"…"}` (empty key removes it)
+`GET /api/search?q=<IP|domain|MAC|port|SID|hash|text>` · `GET /api/search/eve?q=…`
 `GET /api/netperf?window=300|900|3600|21600|86400` · `POST /api/netperf/settings {"wan_down_mbit":3.8,"wan_up_mbit":2.5,"netperf_ping":false,"netperf_ping_targets":["1.1.1.1"],"netperf_ping_devices":true}`
 `GET /api/https` · `POST /api/https {"enabled":true,"https_port":8443,"http_redirect":true,"regenerate":false}` (restarts the service)
 `GET /api/agents` · `GET /api/agents/conns?node=<id>&hours=1` · `GET /api/agents/setup?host=<address>` (secret, certificate, flags) · `POST /api/agents {"enabled":true,"port":8444,"retention_days":7}` (restarts the service when enabled/port change) · `POST /api/agents/secret {"regenerate":true}` · `POST /api/agents/delete {"node":<id>}`
